@@ -1,3 +1,7 @@
 target/
 target/
 target/
+tests/source/
+tests/destination/
+tests/expected/
+tests/source/

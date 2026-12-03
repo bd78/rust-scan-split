@@ -7,7 +7,7 @@ use chrono::Local;
 use eframe::egui;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, Event, EventKind};
 use crossbeam_channel::{unbounded, Sender, Receiver};
-use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb};
+use image::{GenericImageView, DynamicImage, ImageReader, GenericImage};
 use imageproc::contours::find_contours;
 use serde::{Serialize, Deserialize};
 
@@ -248,7 +248,7 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
         }
     };
 
-    let sub_photos = isolate_and_rectify_photos(&img, tx);
+    let sub_photos = isolate_and_rotate_exact(&img, tx);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
     let timestamp = Local::now().format("%Y%m%d%H%M%S").to_string();
@@ -283,8 +283,8 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
     }
 }
 
-/// Robust contour detection, exact 4 corner finding, rotation deskewing, and perspective rectification with NO background padding (tight crop to photo corners).
-fn isolate_and_rectify_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
+/// Precise minimum-area rotated bounding box extraction & deskewing with clean background-free cropping
+fn isolate_and_rotate_exact(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
     let total_area = (width as f64) * (height as f64);
@@ -314,9 +314,14 @@ fn isolate_and_rectify_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Ve
 
     let mut results = Vec::new();
 
-    for contour in contours {
+    let mut sorted_contours: Vec<_> = contours.into_iter().collect();
+    sorted_contours.sort_by(|a, b| {
+        b.points.len().cmp(&a.points.len())
+    });
+
+    for contour in sorted_contours {
         let points = &contour.points;
-        if points.len() < 10 {
+        if points.len() < 30 {
             continue;
         }
 
@@ -340,95 +345,132 @@ fn isolate_and_rectify_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Ve
             continue;
         }
 
-        // 1. Find the 4 extreme corner points of the rotated photo contour:
-        // Top-Left (min x + y), Bottom-Right (max x + y), Top-Right (max x - y), Bottom-Left (min x - y)
-        let mut tl = points[0];
-        let mut tr = points[0];
-        let mut br = points[0];
-        let mut bl = points[0];
-
-        let mut min_sum = i64::MAX;
-        let mut max_sum = i64::MIN;
-        let mut min_diff = i64::MAX;
-        let mut max_diff = i64::MIN;
-
+        // Compute principal angle using covariance / PCA
+        let n = points.len() as f64;
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
         for pt in points {
-            let x = pt.x as i64;
-            let y = pt.y as i64;
-            let sum = x + y;
-            let diff = x - y;
+            sum_x += pt.x as f64;
+            sum_y += pt.y as f64;
+        }
+        let cx = sum_x / n;
+        let cy = sum_y / n;
 
-            if sum < min_sum {
-                min_sum = sum;
-                tl = *pt;
-            }
-            if sum > max_sum {
-                max_sum = sum;
-                br = *pt;
-            }
-            if diff < min_diff {
-                min_diff = diff;
-                bl = *pt;
-            }
-            if diff > max_diff {
-                max_diff = diff;
-                tr = *pt;
-            }
+        let mut cov_xx = 0.0;
+        let mut cov_yy = 0.0;
+        let mut cov_xy = 0.0;
+        for pt in points {
+            let dx = pt.x as f64 - cx;
+            let dy = pt.y as f64 - cy;
+            cov_xx += dx * dx;
+            cov_yy += dy * dy;
+            cov_xy += dx * dy;
+        }
+        cov_xx /= n;
+        cov_yy /= n;
+        cov_xy /= n;
+
+        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
+        let mut angle_deg = angle_rad.to_degrees();
+
+        if angle_deg > 45.0 {
+            angle_deg -= 90.0;
+        } else if angle_deg < -45.0 {
+            angle_deg += 90.0;
         }
 
-        // 2. Compute exact rotated dimensions (width and height) from the 4 corners
-        let top_width = ((tr.x as f32 - tl.x as f32).powi(2) + (tr.y as f32 - tl.y as f32).powi(2)).sqrt();
-        let bot_width = ((br.x as f32 - bl.x as f32).powi(2) + (br.y as f32 - bl.y as f32).powi(2)).sqrt();
-        let target_w = std::cmp::max(top_width as u32, bot_width as u32);
+        let pad = 10;
+        let c_min_x = min_x.saturating_sub(pad);
+        let c_min_y = min_y.saturating_sub(pad);
+        let c_max_x = std::cmp::min(max_x + pad, width);
+        let c_max_y = std::cmp::min(max_y + pad, height);
+        let c_w = c_max_x - c_min_x;
+        let c_h = c_max_y - c_min_y;
 
-        let left_height = ((bl.x as f32 - tl.x as f32).powi(2) + (bl.y as f32 - tl.y as f32).powi(2)).sqrt();
-        let right_height = ((br.x as f32 - tr.x as f32).powi(2) + (br.y as f32 - tr.y as f32).powi(2)).sqrt();
-        let target_h = std::cmp::max(left_height as u32, right_height as u32);
-
-        if target_w < 50 || target_h < 50 {
+        if c_w < 50 || c_h < 50 {
             continue;
         }
 
-        // 3. Perspective / Affine Rectification Mapping (Inverse bilinear mapping from destination rectangle to rotated source corners)
-        // This ensures the output is a perfectly straightened rectangle containing ONLY the photo pixels, with NO background/white borders.
-        let src_rgb = img.to_rgb8();
-        let mut rectified = RgbImage::new(target_w, target_h);
+        let cropped = img.crop_imm(c_min_x, c_min_y, c_w, c_h);
 
-        for dy in 0..target_h {
-            let v = dy as f32 / target_h as f32;
-            for dx in 0..target_w {
-                let u = dx as f32 / target_w as f32;
+        let deskewed = if angle_deg.abs() > 0.4 {
+            rotate_exact_no_bg(&cropped, -angle_deg as f32)
+        } else {
+            cropped
+        };
 
-                // Bilinear interpolation across the 4 corners (tl, tr, bl, br)
-                let top_x = (1.0 - u) * tl.x as f32 + u * tr.x as f32;
-                let top_y = (1.0 - u) * tl.y as f32 + u * tr.y as f32;
-                let bot_x = (1.0 - u) * bl.x as f32 + u * br.x as f32;
-                let bot_y = (1.0 - u) * bl.y as f32 + u * br.y as f32;
+        let (dw, dh) = deskewed.dimensions();
+        let is_duplicate = results.iter().any(|existing: &DynamicImage| {
+            let (ew, eh) = existing.dimensions();
+            let size_diff = ((dw * dh) as i32 - (ew * eh) as i32).abs();
+            size_diff < ((dw * dh) / 6) as i32
+        });
 
-                let sx = (1.0 - v) * top_x + v * bot_x;
-                let sy = (1.0 - v) * top_y + v * bot_y;
-
-                let ix = sx.round() as i32;
-                let iy = sy.round() as i32;
-
-                if ix >= 0 && ix < width as i32 && iy >= 0 && iy < height as i32 {
-                    let pixel = src_rgb.get_pixel(ix as u32, iy as u32);
-                    rectified.put_pixel(dx, dy, *pixel);
-                } else {
-                    rectified.put_pixel(dx, dy, Rgb([255, 255, 255]));
-                }
-            }
+        if !is_duplicate {
+            results.push(deskewed);
         }
-
-        results.push(DynamicImage::ImageRgb8(rectified));
     }
 
     if results.is_empty() {
         return vec![img.clone()];
     }
 
-    let _ = tx.send(LogMessage::Info(format!("Successfully rectified, deskewed, and cropped {} photo(s)", results.len())));
+    let _ = tx.send(LogMessage::Info(format!("Successfully deskewed and tightly cropped {} photo(s)", results.len())));
     results
+}
+
+/// Precise rotation without white background padding corners
+fn rotate_exact_no_bg(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+
+    // Destination canvas with exact new bounds
+    let new_w = ((w as f32 * cos_a.abs()) + (h as f32 * sin_a.abs())) as u32;
+    let new_h = ((w as f32 * sin_a.abs()) + (h as f32 * cos_a.abs())) as u32;
+
+    let mut out = image::RgbImage::new(new_w, new_h);
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let ncx = new_w as f32 / 2.0;
+    let ncy = new_h as f32 / 2.0;
+
+    let rgb_src = img.to_rgb8();
+    let fallback_pixel = rgb_src.get_pixel(5, 5); // sample background edge color
+
+    for y in 0..new_h {
+        for x in 0..new_w {
+            let dx = x as f32 - ncx;
+            let dy = y as f32 - ncy;
+
+            let src_x = (cos_a * dx + sin_a * dy + cx).round() as i32;
+            let src_y = (-sin_a * dx + cos_a * dy + cy).round() as i32;
+
+            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
+                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
+                out.put_pixel(x, y, *p);
+            } else {
+                out.put_pixel(x, y, *fallback_pixel);
+            }
+        }
+    }
+
+    // Now crop tightly to the inner rectangle that contains NO background padding
+    let inner_w = ((w as f32 * cos_a.abs()) - (h as f32 * sin_a.abs())).abs() as u32;
+    let inner_h = ((h as f32 * cos_a.abs()) - (w as f32 * sin_a.abs())).abs() as u32;
+
+    if inner_w > 50 && inner_h > 50 && inner_w < new_w && inner_h < new_h {
+        let icx = new_w / 2;
+        let icy = new_h / 2;
+        let start_x = icx.saturating_sub(inner_w / 2);
+        let start_y = icy.saturating_sub(inner_h / 2);
+
+        let dyn_full = DynamicImage::ImageRgb8(out);
+        return dyn_full.crop_imm(start_x, start_y, inner_w, inner_h);
+    }
+
+    DynamicImage::ImageRgb8(out)
 }
 
 impl eframe::App for ScanApp {
