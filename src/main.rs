@@ -9,12 +9,66 @@ use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, Event, EventKin
 use crossbeam_channel::{unbounded, Sender, Receiver};
 use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb};
 use imageproc::contours::find_contours;
+use serde::{Serialize, Deserialize};
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+enum OutputFormat {
+    TiffUncompressed,
+    Jpeg,
+    Png,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct AppConfig {
+    source_dir: String,
+    dest_dir: String,
+    format: OutputFormat,
+    filename_pattern: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            source_dir: String::new(),
+            dest_dir: String::new(),
+            format: OutputFormat::TiffUncompressed,
+            filename_pattern: "{name}-part-{index}-{timestamp}".to_string(),
+        }
+    }
+}
+
+fn config_path() -> PathBuf {
+    if let Some(mut dir) = dirs::config_dir() {
+        dir.push("scan-split");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.push("config.json");
+        dir
+    } else {
+        PathBuf::from("scan_split_config.json")
+    }
+}
+
+fn load_config() -> AppConfig {
+    let path = config_path();
+    if let Ok(data) = std::fs::read_to_string(path) {
+        serde_json::from_str(&data).unwrap_or_default()
+    } else {
+        AppConfig::default()
+    }
+}
+
+fn save_config(config: &AppConfig) {
+    let path = config_path();
+    if let Ok(data) = serde_json::to_string_pretty(config) {
+        let _ = std::fs::write(path, data);
+    }
+}
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([550.0, 420.0])
-            .with_min_inner_size([450.0, 350.0])
+            .with_inner_size([600.0, 500.0])
+            .with_min_inner_size([500.0, 400.0])
             .with_title("Scan Splitter"),
         ..Default::default()
     };
@@ -39,8 +93,7 @@ enum LogMessage {
 }
 
 struct ScanApp {
-    source_dir: String,
-    dest_dir: String,
+    config: AppConfig,
     is_running: Arc<AtomicBool>,
     status_text: String,
     logs: Vec<LogMessage>,
@@ -52,9 +105,9 @@ struct ScanApp {
 impl ScanApp {
     fn new() -> Self {
         let (log_sender, log_receiver) = unbounded();
+        let config = load_config();
         Self {
-            source_dir: String::new(),
-            dest_dir: String::new(),
+            config,
             is_running: Arc::new(AtomicBool::new(false)),
             status_text: "Stopped".to_string(),
             logs: Vec::new(),
@@ -72,13 +125,15 @@ impl ScanApp {
     }
 
     fn start_monitoring(&mut self) {
-        if self.source_dir.trim().is_empty() || self.dest_dir.trim().is_empty() {
+        save_config(&self.config);
+
+        if self.config.source_dir.trim().is_empty() || self.config.dest_dir.trim().is_empty() {
             self.status_text = "Error: Source and Destination directories must be set.".to_string();
             return;
         }
 
-        let src = PathBuf::from(&self.source_dir);
-        let dst = PathBuf::from(&self.dest_dir);
+        let src = PathBuf::from(&self.config.source_dir);
+        let dst = PathBuf::from(&self.config.dest_dir);
 
         if !src.exists() || !dst.exists() {
             self.status_text = "Error: Source or Destination path does not exist.".to_string();
@@ -93,6 +148,8 @@ impl ScanApp {
         let tx = self.log_sender.clone();
         let src_path = src.clone();
         let dst_path = dst.clone();
+        let format = self.config.format.clone();
+        let pattern = self.config.filename_pattern.clone();
 
         let handle = thread::spawn(move || {
             let (watcher_tx, watcher_rx) = unbounded();
@@ -121,7 +178,7 @@ impl ScanApp {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if is_valid_image(&path) {
-                        process_scan_file(&path, &dst_path, &tx);
+                        process_scan_file(&path, &dst_path, &format, &pattern, &tx);
                     }
                 }
             }
@@ -134,7 +191,7 @@ impl ScanApp {
                                 for path in event.paths {
                                     thread::sleep(Duration::from_millis(500));
                                     if is_valid_image(&path) {
-                                        process_scan_file(&path, &dst_path, &tx);
+                                        process_scan_file(&path, &dst_path, &format, &pattern, &tx);
                                     }
                                 }
                             }
@@ -169,7 +226,7 @@ fn is_valid_image(path: &Path) -> bool {
     }
 }
 
-fn process_scan_file(path: &Path, dest_dir: &Path, tx: &Sender<LogMessage>) {
+fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, pattern: &String, tx: &Sender<LogMessage>) {
     let filename = match path.file_name().and_then(|n| n.to_str()) {
         Some(name) => name,
         None => return,
@@ -203,18 +260,29 @@ fn process_scan_file(path: &Path, dest_dir: &Path, tx: &Sender<LogMessage>) {
 
     for (index, photo_img) in sub_photos.into_iter().enumerate() {
         let part_num = index + 1;
-        let out_filename = format!("{}-part-{}-{}.tiff", base_name, part_num, timestamp);
+
+        let custom_name = pattern
+            .replace("{name}", base_name)
+            .replace("{index}", &part_num.to_string())
+            .replace("{timestamp}", &timestamp);
+
+        let (ext, img_format) = match format {
+            OutputFormat::TiffUncompressed => ("tiff", image::ImageFormat::Tiff),
+            OutputFormat::Jpeg => ("jpg", image::ImageFormat::Jpeg),
+            OutputFormat::Png => ("png", image::ImageFormat::Png),
+        };
+
+        let out_filename = format!("{}.{}", custom_name, ext);
         let out_path = dest_dir.join(out_filename);
 
-        if let Err(e) = photo_img.save_with_format(&out_path, image::ImageFormat::Tiff) {
-            let _ = tx.send(LogMessage::Error(format!("Failed to save TIFF part {}: {}", part_num, e)));
+        if let Err(e) = photo_img.save_with_format(&out_path, img_format) {
+            let _ = tx.send(LogMessage::Error(format!("Failed to save part {}: {}", part_num, e)));
         } else {
-            let _ = tx.send(LogMessage::Success(format!("Saved uncompressed TIFF part {}: {}", part_num, out_path.file_name().unwrap().to_string_lossy())));
+            let _ = tx.send(LogMessage::Success(format!("Saved part {}: {}", part_num, out_path.file_name().unwrap().to_string_lossy())));
         }
     }
 }
 
-/// Pure-Rust contour detection and minimum-area rotated rectangle deskewing
 fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
@@ -247,10 +315,6 @@ fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec
 
     for contour in contours {
         let points = &contour.points;
-        if points.len() < 10 {
-            continue;
-        }
-
         let mut min_x = width;
         let mut max_x = 0;
         let mut min_y = height;
@@ -374,33 +438,76 @@ impl eframe::App for ScanApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
             ui.heading("Flatbed Scan Splitter");
-            ui.label("Contour detection & automatic rotation deskew for scanned photos.");
-            ui.add_space(12.0);
+            ui.label("Configure directories, output format, and naming pattern.");
+            ui.add_space(10.0);
 
+            // Source Directory Row
             ui.horizontal(|ui| {
-                ui.label("Source Directory:");
-                ui.add_sized([ui.available_width() - 40.0, 24.0], egui::TextEdit::singleline(&mut self.source_dir));
+                ui.label("Source Dir:");
+                if ui.add_sized([ui.available_width() - 40.0, 24.0], egui::TextEdit::singleline(&mut self.config.source_dir)).changed() {
+                    save_config(&self.config);
+                }
                 if ui.button("📂").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.source_dir = path.to_string_lossy().to_string();
+                        self.config.source_dir = path.to_string_lossy().to_string();
+                        save_config(&self.config);
                     }
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
+            // Destination Directory Row
             ui.horizontal(|ui| {
-                ui.label("Destination Dir:");
-                ui.add_sized([ui.available_width() - 40.0, 24.0], egui::TextEdit::singleline(&mut self.dest_dir));
+                ui.label("Dest Dir:");
+                if ui.add_sized([ui.available_width() - 40.0, 24.0], egui::TextEdit::singleline(&mut self.config.dest_dir)).changed() {
+                    save_config(&self.config);
+                }
                 if ui.button("📂").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.dest_dir = path.to_string_lossy().to_string();
+                        self.config.dest_dir = path.to_string_lossy().to_string();
+                        save_config(&self.config);
                     }
                 }
             });
 
-            ui.add_space(14.0);
+            ui.add_space(8.0);
 
+            // Output Format & Filename Pattern
+            ui.horizontal(|ui| {
+                ui.label("Format:");
+                egui::ComboBox::from_label("")
+                    .selected_text(match self.config.format {
+                        OutputFormat::TiffUncompressed => "TIFF (Uncompressed)",
+                        OutputFormat::Jpeg => "JPEG",
+                        OutputFormat::Png => "PNG",
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut self.config.format, OutputFormat::TiffUncompressed, "TIFF (Uncompressed)").clicked() {
+                            save_config(&self.config);
+                        }
+                        if ui.selectable_value(&mut self.config.format, OutputFormat::Jpeg, "JPEG").clicked() {
+                            save_config(&self.config);
+                        }
+                        if ui.selectable_value(&mut self.config.format, OutputFormat::Png, "PNG").clicked() {
+                            save_config(&self.config);
+                        }
+                    });
+            });
+
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.label("Pattern:");
+                if ui.add_sized([ui.available_width(), 24.0], egui::TextEdit::singleline(&mut self.config.filename_pattern)).changed() {
+                    save_config(&self.config);
+                }
+            });
+            ui.label(egui::RichText::new("Placeholders: {name}, {index}, {timestamp}").small());
+
+            ui.add_space(10.0);
+
+            // Control Button & Status
             ui.horizontal(|ui| {
                 let running = self.is_running.load(Ordering::SeqCst);
                 if running {
@@ -417,7 +524,7 @@ impl eframe::App for ScanApp {
                 ui.label(format!("Status: {}", self.status_text));
             });
 
-            ui.add_space(14.0);
+            ui.add_space(10.0);
             ui.separator();
             ui.heading("Activity Log");
             ui.add_space(4.0);
