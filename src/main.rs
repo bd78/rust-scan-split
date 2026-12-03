@@ -1,14 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
-use chrono::Local;
-use eframe::egui;
-use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, Event, EventKind};
-use crossbeam_channel::{unbounded, Sender, Receiver};
 use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb};
 use imageproc::contours::find_contours;
+use notify::Watcher;
 use serde::{Serialize, Deserialize};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -94,21 +88,21 @@ enum LogMessage {
 
 struct ScanApp {
     config: AppConfig,
-    is_running: Arc<AtomicBool>,
+    is_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     status_text: String,
     logs: Vec<LogMessage>,
-    log_receiver: Receiver<LogMessage>,
-    log_sender: Sender<LogMessage>,
-    worker_handle: Option<thread::JoinHandle<()>>,
+    log_receiver: crossbeam_channel::Receiver<LogMessage>,
+    log_sender: crossbeam_channel::Sender<LogMessage>,
+    worker_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ScanApp {
     fn new() -> Self {
-        let (log_sender, log_receiver) = unbounded();
+        let (log_sender, log_receiver) = crossbeam_channel::unbounded();
         let config = load_config();
         Self {
             config,
-            is_running: Arc::new(AtomicBool::new(false)),
+            is_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             status_text: "Stopped".to_string(),
             logs: Vec::new(),
             log_receiver,
@@ -140,27 +134,27 @@ impl ScanApp {
             return;
         }
 
-        self.is_running.store(true, Ordering::SeqCst);
+        self.is_running.store(true, std::sync::atomic::Ordering::SeqCst);
         self.status_text = "Running - Monitoring for scans...".to_string();
         self.push_log(LogMessage::Info(format!("Started monitoring: {}", src.display())));
 
-        let is_running = Arc::clone(&self.is_running);
+        let is_running = std::sync::Arc::clone(&self.is_running);
         let tx = self.log_sender.clone();
         let src_path = src.clone();
         let dst_path = dst.clone();
         let format = self.config.format.clone();
         let pattern = self.config.filename_pattern.clone();
 
-        let handle = thread::spawn(move || {
-            let (watcher_tx, watcher_rx) = unbounded();
+        let handle = std::thread::spawn(move || {
+            let (watcher_tx, watcher_rx) = crossbeam_channel::unbounded();
 
-            let mut watcher: RecommendedWatcher = match RecommendedWatcher::new(
-                move |res: Result<Event, notify::Error>| {
+            let mut watcher: notify::RecommendedWatcher = match notify::RecommendedWatcher::new(
+                move |res: Result<notify::Event, notify::Error>| {
                     if let Ok(event) = res {
                         let _ = watcher_tx.send(event);
                     }
                 },
-                Config::default(),
+                notify::Config::default(),
             ) {
                 Ok(w) => w,
                 Err(e) => {
@@ -169,7 +163,7 @@ impl ScanApp {
                 }
             };
 
-            if let Err(e) = watcher.watch(&src_path, RecursiveMode::NonRecursive) {
+            if let Err(e) = watcher.watch(&src_path, notify::RecursiveMode::NonRecursive) {
                 let _ = tx.send(LogMessage::Error(format!("Failed to watch source dir: {}", e)));
                 return;
             }
@@ -183,13 +177,13 @@ impl ScanApp {
                 }
             }
 
-            while is_running.load(Ordering::SeqCst) {
+            while is_running.load(std::sync::atomic::Ordering::SeqCst) {
                 crossbeam_channel::select! {
                     recv(watcher_rx) -> event_res => {
                         if let Ok(event) = event_res {
-                            if matches!(event.kind, EventKind::Create(_)) {
+                            if matches!(event.kind, notify::EventKind::Create(_)) {
                                 for path in event.paths {
-                                    thread::sleep(Duration::from_millis(500));
+                                    std::thread::sleep(Duration::from_millis(500));
                                     if is_valid_image(&path) {
                                         process_scan_file(&path, &dst_path, &format, &pattern, &tx);
                                     }
@@ -207,7 +201,7 @@ impl ScanApp {
     }
 
     fn stop_monitoring(&mut self) {
-        self.is_running.store(false, Ordering::SeqCst);
+        self.is_running.store(false, std::sync::atomic::Ordering::SeqCst);
         self.status_text = "Stopping...".to_string();
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
@@ -226,7 +220,7 @@ fn is_valid_image(path: &Path) -> bool {
     }
 }
 
-fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, pattern: &String, tx: &Sender<LogMessage>) {
+fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, pattern: &String, tx: &crossbeam_channel::Sender<LogMessage>) {
     let filename = match path.file_name().and_then(|n| n.to_str()) {
         Some(name) => name,
         None => return,
@@ -248,10 +242,10 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
         }
     };
 
-    let sub_photos = isolate_and_rotate_photos(&img, tx);
+    let sub_photos = isolate_and_rectify_quadrilateral(&img, tx);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
-    let timestamp = Local::now().format("%Y%m%d%H%M%S").to_string();
+    let timestamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
 
     if sub_photos.is_empty() {
         let _ = tx.send(LogMessage::Error(format!("No photo contours detected in {}", filename)));
@@ -278,12 +272,14 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
         if let Err(e) = photo_img.save_with_format(&out_path, img_format) {
             let _ = tx.send(LogMessage::Error(format!("Failed to save part {}: {}", part_num, e)));
         } else {
-            let _ = tx.send(LogMessage::Success(format!("Saved part {}: {}", part_num, out_path.file_name().unwrap().to_string_lossy())));
+            let _ = tx.send(LogMessage::Success(format!("Saved rectified part {}: {}", part_num, out_path.file_name().unwrap().to_string_lossy())));
         }
     }
 }
 
-fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
+/// Precise quadrilateral detection and perspective rectification using the 4 extreme corners of the photo contour.
+/// This rotates, flattens, and crops the photo cleanly without background padding.
+fn isolate_and_rectify_quadrilateral(img: &DynamicImage, tx: &crossbeam_channel::Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
     let total_area = (width as f64) * (height as f64);
@@ -312,9 +308,17 @@ fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec
     let _ = tx.send(LogMessage::Info(format!("Detected {} contours in scan", contours.len())));
 
     let mut results = Vec::new();
+    let mut sorted_contours: Vec<_> = contours.into_iter().collect();
+    sorted_contours.sort_by(|a, b| {
+        b.points.len().cmp(&a.points.len())
+    });
 
-    for contour in contours {
+    for contour in sorted_contours {
         let points = &contour.points;
+        if points.len() < 30 {
+            continue;
+        }
+
         let mut min_x = width;
         let mut max_x = 0;
         let mut min_y = height;
@@ -335,98 +339,101 @@ fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec
             continue;
         }
 
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        let n = points.len() as f64;
+        // Find the 4 extreme corners of the rotated photo contour:
+        // Top-Left (min x+y), Bottom-Right (max x+y), Top-Right (max x-y), Bottom-Left (min x-y)
+        let mut tl = points[0];
+        let mut tr = points[0];
+        let mut br = points[0];
+        let mut bl = points[0];
+
+        let mut min_sum = i64::MAX;
+        let mut max_sum = i64::MIN;
+        let mut min_diff = i64::MAX;
+        let mut max_diff = i64::MIN;
+
         for pt in points {
-            sum_x += pt.x as f64;
-            sum_y += pt.y as f64;
+            let x = pt.x as i64;
+            let y = pt.y as i64;
+            let sum = x + y;
+            let diff = x - y;
+
+            if sum < min_sum {
+                min_sum = sum;
+                tl = *pt;
+            }
+            if sum > max_sum {
+                max_sum = sum;
+                br = *pt;
+            }
+            if diff < min_diff {
+                min_diff = diff;
+                bl = *pt;
+            }
+            if diff > max_diff {
+                max_diff = diff;
+                tr = *pt;
+            }
         }
-        let mean_x = sum_x / n;
-        let mean_y = sum_y / n;
 
-        let mut cov_xx = 0.0;
-        let mut cov_yy = 0.0;
-        let mut cov_xy = 0.0;
-        for pt in points {
-            let dx = pt.x as f64 - mean_x;
-            let dy = pt.y as f64 - mean_y;
-            cov_xx += dx * dx;
-            cov_yy += dy * dy;
-            cov_xy += dx * dy;
-        }
-        cov_xx /= n;
-        cov_yy /= n;
-        cov_xy /= n;
+        // Compute exact flattened target rectangle width and height
+        let top_w = ((tr.x as f32 - tl.x as f32).powi(2) + (tr.y as f32 - tl.y as f32).powi(2)).sqrt();
+        let bot_w = ((br.x as f32 - bl.x as f32).powi(2) + (br.y as f32 - bl.y as f32).powi(2)).sqrt();
+        let target_w = std::cmp::max(top_w as u32, bot_w as u32);
 
-        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
-        let angle_deg = angle_rad.to_degrees() as f32;
+        let left_h = ((bl.x as f32 - tl.x as f32).powi(2) + (bl.y as f32 - tl.y as f32).powi(2)).sqrt();
+        let right_h = ((br.x as f32 - tr.x as f32).powi(2) + (br.y as f32 - tr.y as f32).powi(2)).sqrt();
+        let target_h = std::cmp::max(left_h as u32, right_h as u32);
 
-        let pad = 10;
-        let crop_x = min_x.saturating_sub(pad);
-        let crop_y = min_y.saturating_sub(pad);
-        let crop_w = std::cmp::min(bw + pad * 2, width - crop_x);
-        let crop_h = std::cmp::min(bh + pad * 2, height - crop_y);
-
-        if crop_w < 50 || crop_h < 50 {
+        if target_w < 50 || target_h < 50 {
             continue;
         }
 
-        let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
+        // Bilinear perspective mapping from destination rectangle to rotated quadrilateral
+        let src_rgb = img.to_rgb8();
+        let mut rectified = RgbImage::new(target_w, target_h);
 
-        let final_photo = if angle_deg.abs() > 0.5 && angle_deg.abs() < 45.0 {
-            rotate_image(&cropped, -angle_deg)
-        } else {
-            cropped
-        };
+        for dy in 0..target_h {
+            let v = dy as f32 / target_h as f32;
+            for dx in 0..target_w {
+                let u = dx as f32 / target_w as f32;
 
-        results.push(final_photo);
-    }
+                let top_x = (1.0 - u) * tl.x as f32 + u * tr.x as f32;
+                let top_y = (1.0 - u) * tl.y as f32 + u * tr.y as f32;
+                let bot_x = (1.0 - u) * bl.x as f32 + u * br.x as f32;
+                let bot_y = (1.0 - u) * bl.y as f32 + u * br.y as f32;
 
-    if results.is_empty() {
-        return vec![img.clone()];
-    }
+                let sx = (1.0 - v) * top_x + v * bot_x;
+                let sy = (1.0 - v) * top_y + v * bot_y;
 
-    let _ = tx.send(LogMessage::Info(format!("Successfully deskewed and isolated {} photo(s)", results.len())));
-    results
-}
+                let ix = sx.round() as i32;
+                let iy = sy.round() as i32;
 
-fn rotate_image(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
-    let (w, h) = img.dimensions();
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
-
-    let new_w = ((w as f32 * cos_a.abs()) + (h as f32 * sin_a.abs())) as u32;
-    let new_h = ((w as f32 * sin_a.abs()) + (h as f32 * cos_a.abs())) as u32;
-
-    let mut out = RgbImage::new(new_w, new_h);
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let ncx = new_w as f32 / 2.0;
-    let ncy = new_h as f32 / 2.0;
-
-    let rgb_src = img.to_rgb8();
-    let bg_color = Rgb([255, 255, 255]);
-
-    for y in 0..new_h {
-        for x in 0..new_w {
-            let dx = x as f32 - ncx;
-            let dy = y as f32 - ncy;
-
-            let src_x = (cos_a * dx + sin_a * dy + cx).round() as i32;
-            let src_y = (-sin_a * dx + cos_a * dy + cy).round() as i32;
-
-            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
-                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
-                out.put_pixel(x, y, *p);
-            } else {
-                out.put_pixel(x, y, bg_color);
+                if ix >= 0 && ix < width as i32 && iy >= 0 && iy < height as i32 {
+                    let pixel = src_rgb.get_pixel(ix as u32, iy as u32);
+                    rectified.put_pixel(dx, dy, *pixel);
+                } else {
+                    rectified.put_pixel(dx, dy, Rgb([255, 255, 255]));
+                }
             }
+        }
+
+        let is_duplicate = results.iter().any(|existing: &DynamicImage| {
+            let (ew, eh) = existing.dimensions();
+            let size_diff = ((target_w * target_h) as i32 - (ew * eh) as i32).abs();
+            size_diff < ((target_w * target_h) / 6) as i32
+        });
+
+        if !is_duplicate {
+            results.push(DynamicImage::ImageRgb8(rectified));
         }
     }
 
-    DynamicImage::ImageRgb8(out)
+    if results.is_empty() {
+        results.push(img.clone());
+    }
+
+    let _ = tx.send(LogMessage::Info(format!("Successfully rectified and cropped {} photo(s)", results.len())));
+    results
 }
 
 impl eframe::App for ScanApp {
@@ -509,19 +516,19 @@ impl eframe::App for ScanApp {
 
             // Control Button & Status
             ui.horizontal(|ui| {
-                let running = self.is_running.load(Ordering::SeqCst);
-                if running {
-                    if ui.button("⏹ Stop Process").clicked() {
-                        self.stop_monitoring();
-                    }
-                } else {
-                    if ui.button("▶ Start Process").clicked() {
-                        self.start_monitoring();
-                    }
-                }
-
-                ui.add_space(16.0);
                 ui.label(format!("Status: {}", self.status_text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let running = self.is_running.load(std::sync::atomic::Ordering::SeqCst);
+                    if running {
+                        if ui.button("⏹ Stop Process").clicked() {
+                            self.stop_monitoring();
+                        }
+                    } else {
+                        if ui.button("▶ Start Process").clicked() {
+                            self.start_monitoring();
+                        }
+                    }
+                });
             });
 
             ui.add_space(10.0);
