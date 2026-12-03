@@ -7,7 +7,8 @@ use chrono::Local;
 use eframe::egui;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, Event, EventKind};
 use crossbeam_channel::{unbounded, Sender, Receiver};
-use image::{GenericImageView, DynamicImage, ImageReader};
+use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb};
+use imageproc::contours::find_contours;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -116,7 +117,6 @@ impl ScanApp {
                 return;
             }
 
-            // Also process any existing files already in source directory on startup
             if let Ok(entries) = std::fs::read_dir(&src_path) {
                 for entry in entries.flatten() {
                     let path = entry.path();
@@ -191,13 +191,13 @@ fn process_scan_file(path: &Path, dest_dir: &Path, tx: &Sender<LogMessage>) {
         }
     };
 
-    let sub_photos = isolate_photos(&img, tx);
+    let sub_photos = isolate_and_rotate_photos(&img, tx);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
     let timestamp = Local::now().format("%Y%m%d%H%M%S").to_string();
 
     if sub_photos.is_empty() {
-        let _ = tx.send(LogMessage::Error(format!("No photos detected in {}", filename)));
+        let _ = tx.send(LogMessage::Error(format!("No photo contours detected in {}", filename)));
         return;
     }
 
@@ -206,8 +206,6 @@ fn process_scan_file(path: &Path, dest_dir: &Path, tx: &Sender<LogMessage>) {
         let out_filename = format!("{}-part-{}-{}.tiff", base_name, part_num, timestamp);
         let out_path = dest_dir.join(out_filename);
 
-        // Save as uncompressed TIFF using the tiff crate or image crate with TiffFormat
-        // image 0.25 supports ImageFormat::Tiff
         if let Err(e) = photo_img.save_with_format(&out_path, image::ImageFormat::Tiff) {
             let _ = tx.send(LogMessage::Error(format!("Failed to save TIFF part {}: {}", part_num, e)));
         } else {
@@ -216,96 +214,155 @@ fn process_scan_file(path: &Path, dest_dir: &Path, tx: &Sender<LogMessage>) {
     }
 }
 
-fn isolate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
+/// Pure-Rust contour detection and minimum-area rotated rectangle deskewing
+fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
-    let mut visited = vec![vec![false; height as usize]; width as usize];
-    let mut rects = Vec::new();
-    let step = 10;
+    let total_area = (width as f64) * (height as f64);
+
+    let mut gray_img = image::GrayImage::new(width, height);
+    for (x, y, p) in rgb_img.enumerate_pixels() {
+        let luma = (p[0] as u32 * 30 + p[1] as u32 * 59 + p[2] as u32 * 11) / 100;
+        gray_img.put_pixel(x, y, image::Luma([luma as u8]));
+    }
 
     let sample_bg = rgb_img.get_pixel(5, 5);
-    let is_light_bg = (sample_bg[0] as i32 + sample_bg[1] as i32 + sample_bg[2] as i32) / 3 > 200;
+    let is_light_bg = (sample_bg[0] as u32 + sample_bg[1] as u32 + sample_bg[2] as u32) / 3 > 200;
 
-    for y in (0..height).step_by(step) {
-        for x in (0..width).step_by(step) {
-            let p = rgb_img.get_pixel(x, y);
-            let is_bg = if is_light_bg {
-                (p[0] as i32 + p[1] as i32 + p[2] as i32) / 3 > 215
+    let mut binary_img = image::GrayImage::new(width, height);
+    for (x, y, p) in gray_img.enumerate_pixels() {
+        let val = p[0];
+        let is_fg = if is_light_bg {
+            val < 215
+        } else {
+            val > 40
+        };
+        binary_img.put_pixel(x, y, image::Luma([if is_fg { 255 } else { 0 }]));
+    }
+
+    let contours = find_contours::<u32>(&binary_img);
+    let _ = tx.send(LogMessage::Info(format!("Detected {} contours in scan", contours.len())));
+
+    let mut results = Vec::new();
+
+    for contour in contours {
+        let points = &contour.points;
+        if points.len() < 10 {
+            continue;
+        }
+
+        let mut min_x = width;
+        let mut max_x = 0;
+        let mut min_y = height;
+        let mut max_y = 0;
+
+        for pt in points {
+            if pt.x < min_x { min_x = pt.x; }
+            if pt.x > max_x { max_x = pt.x; }
+            if pt.y < min_y { min_y = pt.y; }
+            if pt.y > max_y { max_y = pt.y; }
+        }
+
+        let bw = max_x - min_x;
+        let bh = max_y - min_y;
+        let area = (bw * bh) as f64;
+
+        if area < total_area * 0.02 || area > total_area * 0.95 {
+            continue;
+        }
+
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        let n = points.len() as f64;
+        for pt in points {
+            sum_x += pt.x as f64;
+            sum_y += pt.y as f64;
+        }
+        let mean_x = sum_x / n;
+        let mean_y = sum_y / n;
+
+        let mut cov_xx = 0.0;
+        let mut cov_yy = 0.0;
+        let mut cov_xy = 0.0;
+        for pt in points {
+            let dx = pt.x as f64 - mean_x;
+            let dy = pt.y as f64 - mean_y;
+            cov_xx += dx * dx;
+            cov_yy += dy * dy;
+            cov_xy += dx * dy;
+        }
+        cov_xx /= n;
+        cov_yy /= n;
+        cov_xy /= n;
+
+        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
+        let angle_deg = angle_rad.to_degrees() as f32;
+
+        let pad = 10;
+        let crop_x = min_x.saturating_sub(pad);
+        let crop_y = min_y.saturating_sub(pad);
+        let crop_w = std::cmp::min(bw + pad * 2, width - crop_x);
+        let crop_h = std::cmp::min(bh + pad * 2, height - crop_y);
+
+        if crop_w < 50 || crop_h < 50 {
+            continue;
+        }
+
+        let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
+
+        let final_photo = if angle_deg.abs() > 0.5 && angle_deg.abs() < 45.0 {
+            rotate_image(&cropped, -angle_deg)
+        } else {
+            cropped
+        };
+
+        results.push(final_photo);
+    }
+
+    if results.is_empty() {
+        return vec![img.clone()];
+    }
+
+    let _ = tx.send(LogMessage::Info(format!("Successfully deskewed and isolated {} photo(s)", results.len())));
+    results
+}
+
+fn rotate_image(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+
+    let new_w = ((w as f32 * cos_a.abs()) + (h as f32 * sin_a.abs())) as u32;
+    let new_h = ((w as f32 * sin_a.abs()) + (h as f32 * cos_a.abs())) as u32;
+
+    let mut out = RgbImage::new(new_w, new_h);
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let ncx = new_w as f32 / 2.0;
+    let ncy = new_h as f32 / 2.0;
+
+    let rgb_src = img.to_rgb8();
+    let bg_color = Rgb([255, 255, 255]);
+
+    for y in 0..new_h {
+        for x in 0..new_w {
+            let dx = x as f32 - ncx;
+            let dy = y as f32 - ncy;
+
+            let src_x = (cos_a * dx + sin_a * dy + cx).round() as i32;
+            let src_y = (-sin_a * dx + cos_a * dy + cy).round() as i32;
+
+            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
+                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
+                out.put_pixel(x, y, *p);
             } else {
-                (p[0] as i32 + p[1] as i32 + p[2] as i32) / 3 < 40
-            };
-
-            if !is_bg && !visited[x as usize][y as usize] {
-                let mut min_x = x;
-                let mut max_x = x;
-                let mut min_y = y;
-                let mut max_y = y;
-
-                let mut queue = vec![(x, y)];
-                visited[x as usize][y as usize] = true;
-                let mut count = 0;
-
-                while let Some((cx, cy)) = queue.pop() {
-                    count += 1;
-                    if cx < min_x { min_x = cx; }
-                    if cx > max_x { max_x = cx; }
-                    if cy < min_y { min_y = cy; }
-                    if cy > max_y { max_y = cy; }
-
-                    let neighbors = [
-                        (cx.saturating_sub(step as u32), cy),
-                        (std::cmp::min(cx + step as u32, width - 1), cy),
-                        (cx, cy.saturating_sub(step as u32)),
-                        (cx, std::cmp::min(cy + step as u32, height - 1)),
-                    ];
-
-                    for &(nx, ny) in &neighbors {
-                        if !visited[nx as usize][ny as usize] {
-                            let np = rgb_img.get_pixel(nx, ny);
-                            let n_is_bg = if is_light_bg {
-                                (np[0] as i32 + np[1] as i32 + np[2] as i32) / 3 > 215
-                            } else {
-                                (np[0] as i32 + np[1] as i32 + np[2] as i32) / 3 < 40
-                            };
-                            if !n_is_bg {
-                                visited[nx as usize][ny as usize] = true;
-                                queue.push((nx, ny));
-                            }
-                        }
-                    }
-
-                    if count > 50000 {
-                        break;
-                    }
-                }
-
-                let box_w = max_x - min_x;
-                let box_h = max_y - min_y;
-                if box_w > width / 20 && box_h > height / 20 {
-                    let pad = 15;
-                    let p_min_x = min_x.saturating_sub(pad);
-                    let p_min_y = min_y.saturating_sub(pad);
-                    let p_max_x = std::cmp::min(max_x + pad, width);
-                    let p_max_y = std::cmp::min(max_y + pad, height);
-                    rects.push((p_min_x, p_min_y, p_max_x - p_min_x, p_max_y - p_min_y));
-                }
+                out.put_pixel(x, y, bg_color);
             }
         }
     }
 
-    let _ = tx.send(LogMessage::Info(format!("Detected {} separate photo(s) in scan", rects.len())));
-
-    if rects.is_empty() {
-        return vec![img.clone()];
-    }
-
-    let mut results = Vec::new();
-    for (rx, ry, rw, rh) in rects {
-        let cropped = img.crop_imm(rx, ry, rw, rh);
-        results.push(cropped);
-    }
-
-    results
+    DynamicImage::ImageRgb8(out)
 }
 
 impl eframe::App for ScanApp {
@@ -317,7 +374,7 @@ impl eframe::App for ScanApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
             ui.heading("Flatbed Scan Splitter");
-            ui.label("Isolate individual photos from full flatbed scanner plates automatically.");
+            ui.label("Contour detection & automatic rotation deskew for scanned photos.");
             ui.add_space(12.0);
 
             ui.horizontal(|ui| {
