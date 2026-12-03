@@ -248,7 +248,7 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
         }
     };
 
-    let sub_photos = isolate_and_rotate_photos(&img, tx);
+    let sub_photos = isolate_and_rectify_photos(&img, tx);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
     let timestamp = Local::now().format("%Y%m%d%H%M%S").to_string();
@@ -283,7 +283,8 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
     }
 }
 
-fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
+/// Robust contour detection, exact 4 corner finding, rotation deskewing, and perspective rectification with NO background padding (tight crop to photo corners).
+fn isolate_and_rectify_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
     let total_area = (width as f64) * (height as f64);
@@ -315,6 +316,10 @@ fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec
 
     for contour in contours {
         let points = &contour.points;
+        if points.len() < 10 {
+            continue;
+        }
+
         let mut min_x = width;
         let mut max_x = 0;
         let mut min_y = height;
@@ -335,98 +340,95 @@ fn isolate_and_rotate_photos(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec
             continue;
         }
 
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        let n = points.len() as f64;
+        // 1. Find the 4 extreme corner points of the rotated photo contour:
+        // Top-Left (min x + y), Bottom-Right (max x + y), Top-Right (max x - y), Bottom-Left (min x - y)
+        let mut tl = points[0];
+        let mut tr = points[0];
+        let mut br = points[0];
+        let mut bl = points[0];
+
+        let mut min_sum = i64::MAX;
+        let mut max_sum = i64::MIN;
+        let mut min_diff = i64::MAX;
+        let mut max_diff = i64::MIN;
+
         for pt in points {
-            sum_x += pt.x as f64;
-            sum_y += pt.y as f64;
+            let x = pt.x as i64;
+            let y = pt.y as i64;
+            let sum = x + y;
+            let diff = x - y;
+
+            if sum < min_sum {
+                min_sum = sum;
+                tl = *pt;
+            }
+            if sum > max_sum {
+                max_sum = sum;
+                br = *pt;
+            }
+            if diff < min_diff {
+                min_diff = diff;
+                bl = *pt;
+            }
+            if diff > max_diff {
+                max_diff = diff;
+                tr = *pt;
+            }
         }
-        let mean_x = sum_x / n;
-        let mean_y = sum_y / n;
 
-        let mut cov_xx = 0.0;
-        let mut cov_yy = 0.0;
-        let mut cov_xy = 0.0;
-        for pt in points {
-            let dx = pt.x as f64 - mean_x;
-            let dy = pt.y as f64 - mean_y;
-            cov_xx += dx * dx;
-            cov_yy += dy * dy;
-            cov_xy += dx * dy;
-        }
-        cov_xx /= n;
-        cov_yy /= n;
-        cov_xy /= n;
+        // 2. Compute exact rotated dimensions (width and height) from the 4 corners
+        let top_width = ((tr.x as f32 - tl.x as f32).powi(2) + (tr.y as f32 - tl.y as f32).powi(2)).sqrt();
+        let bot_width = ((br.x as f32 - bl.x as f32).powi(2) + (br.y as f32 - bl.y as f32).powi(2)).sqrt();
+        let target_w = std::cmp::max(top_width as u32, bot_width as u32);
 
-        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
-        let angle_deg = angle_rad.to_degrees() as f32;
+        let left_height = ((bl.x as f32 - tl.x as f32).powi(2) + (bl.y as f32 - tl.y as f32).powi(2)).sqrt();
+        let right_height = ((br.x as f32 - tr.x as f32).powi(2) + (br.y as f32 - tr.y as f32).powi(2)).sqrt();
+        let target_h = std::cmp::max(left_height as u32, right_height as u32);
 
-        let pad = 10;
-        let crop_x = min_x.saturating_sub(pad);
-        let crop_y = min_y.saturating_sub(pad);
-        let crop_w = std::cmp::min(bw + pad * 2, width - crop_x);
-        let crop_h = std::cmp::min(bh + pad * 2, height - crop_y);
-
-        if crop_w < 50 || crop_h < 50 {
+        if target_w < 50 || target_h < 50 {
             continue;
         }
 
-        let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
+        // 3. Perspective / Affine Rectification Mapping (Inverse bilinear mapping from destination rectangle to rotated source corners)
+        // This ensures the output is a perfectly straightened rectangle containing ONLY the photo pixels, with NO background/white borders.
+        let src_rgb = img.to_rgb8();
+        let mut rectified = RgbImage::new(target_w, target_h);
 
-        let final_photo = if angle_deg.abs() > 0.5 && angle_deg.abs() < 45.0 {
-            rotate_image(&cropped, -angle_deg)
-        } else {
-            cropped
-        };
+        for dy in 0..target_h {
+            let v = dy as f32 / target_h as f32;
+            for dx in 0..target_w {
+                let u = dx as f32 / target_w as f32;
 
-        results.push(final_photo);
+                // Bilinear interpolation across the 4 corners (tl, tr, bl, br)
+                let top_x = (1.0 - u) * tl.x as f32 + u * tr.x as f32;
+                let top_y = (1.0 - u) * tl.y as f32 + u * tr.y as f32;
+                let bot_x = (1.0 - u) * bl.x as f32 + u * br.x as f32;
+                let bot_y = (1.0 - u) * bl.y as f32 + u * br.y as f32;
+
+                let sx = (1.0 - v) * top_x + v * bot_x;
+                let sy = (1.0 - v) * top_y + v * bot_y;
+
+                let ix = sx.round() as i32;
+                let iy = sy.round() as i32;
+
+                if ix >= 0 && ix < width as i32 && iy >= 0 && iy < height as i32 {
+                    let pixel = src_rgb.get_pixel(ix as u32, iy as u32);
+                    rectified.put_pixel(dx, dy, *pixel);
+                } else {
+                    rectified.put_pixel(dx, dy, Rgb([255, 255, 255]));
+                }
+            }
+        }
+
+        results.push(DynamicImage::ImageRgb8(rectified));
     }
 
     if results.is_empty() {
         return vec![img.clone()];
     }
 
-    let _ = tx.send(LogMessage::Info(format!("Successfully deskewed and isolated {} photo(s)", results.len())));
+    let _ = tx.send(LogMessage::Info(format!("Successfully rectified, deskewed, and cropped {} photo(s)", results.len())));
     results
-}
-
-fn rotate_image(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
-    let (w, h) = img.dimensions();
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
-
-    let new_w = ((w as f32 * cos_a.abs()) + (h as f32 * sin_a.abs())) as u32;
-    let new_h = ((w as f32 * sin_a.abs()) + (h as f32 * cos_a.abs())) as u32;
-
-    let mut out = RgbImage::new(new_w, new_h);
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let ncx = new_w as f32 / 2.0;
-    let ncy = new_h as f32 / 2.0;
-
-    let rgb_src = img.to_rgb8();
-    let bg_color = Rgb([255, 255, 255]);
-
-    for y in 0..new_h {
-        for x in 0..new_w {
-            let dx = x as f32 - ncx;
-            let dy = y as f32 - ncy;
-
-            let src_x = (cos_a * dx + sin_a * dy + cx).round() as i32;
-            let src_y = (-sin_a * dx + cos_a * dy + cy).round() as i32;
-
-            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
-                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
-                out.put_pixel(x, y, *p);
-            } else {
-                out.put_pixel(x, y, bg_color);
-            }
-        }
-    }
-
-    DynamicImage::ImageRgb8(out)
 }
 
 impl eframe::App for ScanApp {
@@ -509,19 +511,19 @@ impl eframe::App for ScanApp {
 
             // Control Button & Status
             ui.horizontal(|ui| {
-                let running = self.is_running.load(Ordering::SeqCst);
-                if running {
-                    if ui.button("⏹ Stop Process").clicked() {
-                        self.stop_monitoring();
-                    }
-                } else {
-                    if ui.button("▶ Start Process").clicked() {
-                        self.start_monitoring();
-                    }
-                }
-
-                ui.add_space(16.0);
                 ui.label(format!("Status: {}", self.status_text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let running = self.is_running.load(Ordering::SeqCst);
+                    if running {
+                        if ui.button("⏹ Stop Process").clicked() {
+                            self.stop_monitoring();
+                        }
+                    } else {
+                        if ui.button("▶ Start Process").clicked() {
+                            self.start_monitoring();
+                        }
+                    }
+                });
             });
 
             ui.add_space(10.0);
