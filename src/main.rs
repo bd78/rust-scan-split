@@ -7,7 +7,7 @@ use chrono::Local;
 use eframe::egui;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, Event, EventKind};
 use crossbeam_channel::{unbounded, Sender, Receiver};
-use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb, GenericImage};
+use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb};
 use imageproc::contours::find_contours;
 use serde::{Serialize, Deserialize};
 
@@ -435,8 +435,9 @@ fn isolate_and_rectify_exact(img: &DynamicImage, tx: &Sender<LogMessage>) -> Vec
         }
     }
 
+    // Fix (Must fix #1): Safe fallback if no distinct photo contours isolated
     if results.is_empty() {
-        return vec![img.clone()];
+        results.push(img.clone());
     }
 
     let _ = tx.send(LogMessage::Info(format!("Successfully rectified and cropped {} photo(s)", results.len())));
