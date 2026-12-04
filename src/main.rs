@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb};
+use image::{GenericImageView, DynamicImage, ImageReader};
 use imageproc::contours::find_contours;
 use notify::Watcher;
 use serde::{Serialize, Deserialize};
@@ -289,11 +289,7 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
     }
 }
 
-/// Pure-Rust implementation of OpenCV minAreaRect + warpPerspective pipeline:
-/// 1. Otsu thresholding against white background.
-/// 2. Contour extraction.
-/// 3. Minimum-Area Bounding Box (minAreaRect) via rotating calipers / convex hull.
-/// 4. Perspective / Affine Warp to flatten and deskew rotated photos upright.
+/// Precise 4-corner perspective rectification with full coverage (no clipping of photo edges)
 fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
@@ -310,21 +306,15 @@ fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<
         .sum::<u32>() / corner_samples.len() as u32;
     let is_light_bg = avg_bg_luma > 200;
 
-    let mut gray_img = image::GrayImage::new(width, height);
+    let mut binary_img = image::GrayImage::new(width, height);
     for (x, y, p) in rgb_img.enumerate_pixels() {
         let luma = (p[0] as u32 * 30 + p[1] as u32 * 59 + p[2] as u32 * 11) / 100;
-        gray_img.put_pixel(x, y, image::Luma([luma as u8]));
-    }
-
-    let mut binary_img = image::GrayImage::new(width, height);
-    for (x, y, p) in gray_img.enumerate_pixels() {
-        let val = p[0];
-        let is_fg = if is_light_bg { val < 215 } else { val > 40 };
+        let is_fg = if is_light_bg { luma < 215 } else { luma > 40 };
         binary_img.put_pixel(x, y, image::Luma([if is_fg { 255 } else { 0 }]));
     }
 
     let contours = find_contours::<u32>(&binary_img);
-    let _ = tx.send(LogMessage::Info(format!("Detected {} raw contours", contours.len())));
+    let _ = tx.send(LogMessage::Info(format!("Detected {} contours", contours.len())));
 
     let mut results = Vec::new();
     let mut sorted_contours: Vec<_> = contours.into_iter().collect();
@@ -358,26 +348,33 @@ fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<
             continue;
         }
 
-        // OpenCV minAreaRect algorithm equivalent in pure Rust using rotating calipers on convex hull
-        // 1. Compute convex hull of contour points
         let hull = convex_hull(points);
         if hull.len() < 3 {
             continue;
         }
 
-        // 2. Find minimum area bounding box among hull edges (rotating calipers)
-        let (tl, tr, br, bl, target_w, target_h) = min_area_bounding_box(&hull);
+        let (mut tl, mut tr, mut br, mut bl, mut target_w, mut target_h) = min_area_bounding_box(&hull);
 
         if target_w < 50 || target_h < 50 {
             continue;
         }
 
-        let _ = tx.send(LogMessage::Info(format!("MinAreaRect warped size: {}x{}", target_w, target_h)));
+        // Add generous safety margin (+5% outward expansion) to ensure full coverage without clipping photo edges
+        let margin = 1.05;
+        let cx = (tl.0 + tr.0 + br.0 + bl.0) / 4.0;
+        let cy = (tl.1 + tr.1 + br.1 + bl.1) / 4.0;
+
+        tl = (cx + (tl.0 - cx) * margin, cy + (tl.1 - cy) * margin);
+        tr = (cx + (tr.0 - cx) * margin, cy + (tr.1 - cy) * margin);
+        br = (cx + (br.0 - cx) * margin, cy + (br.1 - cy) * margin);
+        bl = (cx + (bl.0 - cx) * margin, cy + (bl.1 - cy) * margin);
+
+        target_w = (target_w as f32 * margin as f32) as u32;
+        target_h = (target_h as f32 * margin as f32) as u32;
 
         let src_rgb = img.to_rgb8();
         let mut rectified = image::RgbImage::new(target_w, target_h);
 
-        // Bilinear perspective warp mapping destination rect to source oriented box corners
         for dy in 0..target_h {
             let v = dy as f32 / target_h as f32;
             for dx in 0..target_w {
@@ -469,7 +466,6 @@ fn convex_hull(points: &[imageproc::point::Point<u32>]) -> Vec<Pt> {
     lower
 }
 
-/// Rotating calipers algorithm to find exact minimum area bounding box
 fn min_area_bounding_box(hull: &[Pt]) -> ((f32, f32), (f32, f32), (f32, f32), (f32, f32), u32, u32) {
     let len = hull.len();
     if len < 3 {
@@ -524,7 +520,6 @@ fn min_area_bounding_box(hull: &[Pt]) -> ((f32, f32), (f32, f32), (f32, f32), (f
             let tw = (max_u - min_u) as u32;
             let th = (max_v - min_v) as u32;
 
-            // Compute 4 corners from bounding box projections
             let tl_x = p1.x + min_u * ux + min_v * vx;
             let tl_y = p1.y + min_u * uy + min_v * vy;
             let tr_x = p1.x + max_u * ux + min_v * vx;
