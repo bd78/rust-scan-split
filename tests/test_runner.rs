@@ -27,7 +27,7 @@ fn real_scan_matches_expected_crops() {
     }
 
     let scan = ImageReader::open(source).unwrap().decode().unwrap();
-    let photos = scan_split::split_photos(&scan);
+    let photos = scan_split::split_photos(&scan, &scan_split::SplitParams::default());
     assert_eq!(photos.len(), 2, "expected exactly two photos");
 
     let out_dir = Path::new("tests/destination");
