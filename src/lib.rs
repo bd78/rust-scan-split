@@ -13,15 +13,30 @@ use imageproc::geometry::{contour_area, min_area_rect};
 use imageproc::morphology::open;
 use imageproc::point::Point;
 
-/// Detection runs on a copy whose longest side is at most this many pixels (speed; the warp uses full resolution).
-const DETECT_MAX_SIDE: u32 = 2000;
-/// Luma distance from the scanner background that counts as "photo".
-const BG_DELTA: u8 = 10;
-/// Regions whose min-area rectangle covers less than this fraction of the scan are dust/noise.
-const MIN_AREA_FRAC: f32 = 0.01;
-/// Detection-image pixels trimmed off each edge so no background fringe survives: corners are only
-/// known to about one detection pixel, plus the blur of the paper edge. At 600 dpi this is ~14 px (0.6 mm).
-const EDGE_INSET: f32 = 4.0;
+/// Tuning knobs for [`split_photos`]. Defaults are tuned on 600 dpi scans of prints on a white lid.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SplitParams {
+    /// Detection runs on a copy whose longest side is at most this many pixels (speed; the warp
+    /// uses full resolution). Raise it if prints lying very close together get merged.
+    pub detect_max_side: u32,
+    /// Luma distance from the scanner background that counts as "photo". Lower it if very light
+    /// photo edges are cut off; raise it if lid texture or shadows are detected as photos.
+    pub bg_delta: u8,
+    /// Regions whose rectangle covers less than this percentage of the scan are dust/noise.
+    pub min_area_pct: f32,
+    /// Detection pixels trimmed off each edge so no background fringe survives (corners are known
+    /// to about one detection pixel, plus the blur of the paper edge). 4 = ~0.6 mm at 600 dpi.
+    pub edge_trim: f32,
+    /// Radius of the morphological open that removes dust and cuts thin bridges between prints.
+    pub dust_radius: u8,
+}
+
+impl Default for SplitParams {
+    fn default() -> Self {
+        Self { detect_max_side: 2000, bg_delta: 10, min_area_pct: 1.0, edge_trim: 4.0, dust_radius: 2 }
+    }
+}
 
 pub struct Photo {
     pub image: DynamicImage,
@@ -33,17 +48,18 @@ pub struct Photo {
 }
 
 /// Detects every photo on the scan and returns them deskewed, in reading order (top to bottom, then left to right).
-pub fn split_photos(scan: &DynamicImage) -> Vec<Photo> {
+pub fn split_photos(scan: &DynamicImage, params: &SplitParams) -> Vec<Photo> {
     let (w, h) = (scan.width(), scan.height());
-    let scale = (w.max(h) as f32 / DETECT_MAX_SIDE as f32).max(1.0);
+    // Floor and cap guard against hand-edited config values (division by ~0, very slow morphology).
+    let scale = (w.max(h) as f32 / params.detect_max_side.max(100) as f32).max(1.0);
     let (dw, dh) = ((w as f32 / scale).round() as u32, (h as f32 / scale).round() as u32);
     // Too small to hold a photo; also keeps the frame arithmetic in foreground_mask from underflowing.
     if dw < 16 || dh < 16 {
         return Vec::new();
     }
     let luma = imageops::resize(&scan.to_luma8(), dw, dh, imageops::FilterType::Triangle);
-    let mask = foreground_mask(&luma);
-    let min_area = MIN_AREA_FRAC * (luma.width() * luma.height()) as f32;
+    let mask = foreground_mask(&luma, params.bg_delta, params.dust_radius.min(20));
+    let min_area = params.min_area_pct / 100.0 * (luma.width() * luma.height()) as f32;
 
     let mut found: Vec<([(f32, f32); 4], f32, f32)> = find_contours::<i32>(&mask)
         .into_iter()
@@ -75,14 +91,14 @@ pub fn split_photos(scan: &DynamicImage) -> Vec<Photo> {
     found
         .into_iter()
         .filter_map(|(corners, angle_deg, fill_ratio)| {
-            let image = rectify(src, corners, EDGE_INSET * scale)?;
+            let image = rectify(src, corners, params.edge_trim.max(0.0) * scale)?;
             Some(Photo { image, angle_deg, fill_ratio })
         })
         .collect()
 }
 
 /// Binary mask of "not scanner background", cleaned with morphology.
-fn foreground_mask(luma: &GrayImage) -> GrayImage {
+fn foreground_mask(luma: &GrayImage, bg_delta: u8, dust_radius: u8) -> GrayImage {
     let (w, h) = luma.dimensions();
     // Background level = median of the outer frame, which is almost always bare scanner lid.
     let mut frame: Vec<u8> = luma
@@ -96,13 +112,13 @@ fn foreground_mask(luma: &GrayImage) -> GrayImage {
     let mask = GrayImage::from_fn(w, h, |x, y| {
         let v = luma.get_pixel(x, y)[0];
         // Dark photos on a light lid and light photos on a dark lid both work.
-        let fg = if bg >= 128 { v < bg.saturating_sub(BG_DELTA) } else { v > bg.saturating_add(BG_DELTA) };
+        let fg = if bg >= 128 { v < bg.saturating_sub(bg_delta) } else { v > bg.saturating_add(bg_delta) };
         let at_frame = x < 2 || y < 2 || x >= w - 2 || y >= h - 2; // scan-bed edge shadows
         Luma([if fg && !at_frame { 255 } else { 0 }])
     });
     // Open drops dust and cuts thin bridges between prints laid close together. No close: dents
     // from light patches on a photo's edge do not matter, the min-area rect is built on the convex hull.
-    open(&mask, Norm::LInf, 2)
+    open(&mask, Norm::LInf, dust_radius)
 }
 
 /// Orders the min-area-rect corners as [top-left, top-right, bottom-right, bottom-left] of the
@@ -197,13 +213,13 @@ mod tests {
         draw_rotated(&mut scan, 600.0, 1150.0, 600.0, 400.0, -33.0, [60, 90, 120]);
         draw_rotated(&mut scan, 100.0, 1550.0, 6.0, 6.0, 0.0, [0, 0, 0]); // dust speck
 
-        let photos = split_photos(&DynamicImage::ImageRgb8(scan));
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan), &SplitParams::default());
 
         assert_eq!(photos.len(), 2, "same-size prints must not be merged or deduplicated");
         for (p, want_angle) in photos.iter().zip([27.0, -33.0]) {
             let (w, h) = (p.image.width() as f32, p.image.height() as f32);
-            assert!((w - (600.0 - 2.0 * EDGE_INSET)).abs() <= 8.0, "width {w}");
-            assert!((h - (400.0 - 2.0 * EDGE_INSET)).abs() <= 8.0, "height {h}");
+            assert!((w - (600.0 - 2.0 * SplitParams::default().edge_trim)).abs() <= 8.0, "width {w}");
+            assert!((h - (400.0 - 2.0 * SplitParams::default().edge_trim)).abs() <= 8.0, "height {h}");
             assert!((p.angle_deg - want_angle).abs() < 1.0, "angle {}", p.angle_deg);
             assert!(p.fill_ratio > 0.95);
             // No scanner-white fringe left on any edge.
@@ -218,7 +234,7 @@ mod tests {
         let mut scan = image::RgbImage::from_pixel(1600, 800, Rgb([255, 255, 255]));
         draw_rotated(&mut scan, 400.0, 420.0, 500.0, 350.0, 8.0, [200, 0, 0]); // left, slightly lower
         draw_rotated(&mut scan, 1150.0, 380.0, 500.0, 350.0, -6.0, [0, 0, 200]);
-        let photos = split_photos(&DynamicImage::ImageRgb8(scan));
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan), &SplitParams::default());
         assert_eq!(photos.len(), 2);
         assert_eq!(photos[0].image.to_rgb8().get_pixel(10, 10)[0], 200, "left photo must come first");
     }
@@ -226,7 +242,7 @@ mod tests {
     #[test]
     fn tiny_and_empty_scans_return_nothing() {
         for (w, h) in [(0, 0), (1, 1), (3, 2)] {
-            assert!(split_photos(&DynamicImage::new_rgb8(w, h)).is_empty());
+            assert!(split_photos(&DynamicImage::new_rgb8(w, h), &SplitParams::default()).is_empty());
         }
     }
 
@@ -235,16 +251,30 @@ mod tests {
         let mut scan = image::RgbImage::from_pixel(800, 800, Rgb([255, 255, 255]));
         draw_rotated(&mut scan, 250.0, 400.0, 300.0, 200.0, 10.0, [90, 90, 90]);
         draw_rotated(&mut scan, 600.0, 400.0, 300.0, 200.0, -10.0, [90, 90, 90]);
-        let photos = split_photos(&DynamicImage::ImageRgb8(scan).into_rgba8().into());
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan).into_rgba8().into(), &SplitParams::default());
         assert_eq!(photos.len(), 2);
         assert!(photos.iter().all(|p| matches!(p.image, DynamicImage::ImageRgb8(_))));
+    }
+
+    #[test]
+    fn changed_parameters_change_the_result() {
+        let mut scan = image::RgbImage::from_pixel(800, 800, Rgb([255, 255, 255]));
+        draw_rotated(&mut scan, 400.0, 400.0, 400.0, 300.0, 5.0, [90, 90, 90]); // ~19% of the scan
+        let scan = DynamicImage::ImageRgb8(scan);
+        let split = |p: SplitParams| split_photos(&scan, &p);
+        let d = SplitParams::default;
+
+        let base = split(d())[0].image.width();
+        assert!(split(SplitParams { min_area_pct: 50.0, ..d() }).is_empty(), "min_area_pct ignored");
+        assert!(split(SplitParams { bg_delta: 200, ..d() }).is_empty(), "bg_delta ignored");
+        assert!(split(SplitParams { edge_trim: 20.0, ..d() })[0].image.width() < base, "edge_trim ignored");
     }
 
     #[test]
     fn near_45_degrees_resolves_to_landscape() {
         let mut scan = image::RgbImage::from_pixel(1400, 1400, Rgb([255, 255, 255]));
         draw_rotated(&mut scan, 700.0, 700.0, 700.0, 450.0, 46.0, [80, 80, 80]);
-        let photos = split_photos(&DynamicImage::ImageRgb8(scan));
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan), &SplitParams::default());
         assert_eq!(photos.len(), 1);
         assert!(photos[0].image.width() > photos[0].image.height());
     }
@@ -254,7 +284,7 @@ mod tests {
         let mut scan = image::RgbImage::from_pixel(800, 800, Rgb([5, 5, 5]));
         draw_rotated(&mut scan, 400.0, 400.0, 500.0, 300.0, -12.0, [200, 180, 160]);
         let scan16 = DynamicImage::ImageRgb8(scan).into_rgb16();
-        let photos = split_photos(&DynamicImage::ImageRgb16(scan16));
+        let photos = split_photos(&DynamicImage::ImageRgb16(scan16), &SplitParams::default());
         assert_eq!(photos.len(), 1);
         assert!(matches!(photos[0].image, DynamicImage::ImageRgb16(_)));
     }
