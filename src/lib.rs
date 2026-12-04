@@ -36,12 +36,12 @@ pub struct Photo {
 pub fn split_photos(scan: &DynamicImage) -> Vec<Photo> {
     let (w, h) = (scan.width(), scan.height());
     let scale = (w.max(h) as f32 / DETECT_MAX_SIDE as f32).max(1.0);
-    let luma = imageops::resize(
-        &scan.to_luma8(),
-        (w as f32 / scale).round() as u32,
-        (h as f32 / scale).round() as u32,
-        imageops::FilterType::Triangle,
-    );
+    let (dw, dh) = ((w as f32 / scale).round() as u32, (h as f32 / scale).round() as u32);
+    // Too small to hold a photo; also keeps the frame arithmetic in foreground_mask from underflowing.
+    if dw < 16 || dh < 16 {
+        return Vec::new();
+    }
+    let luma = imageops::resize(&scan.to_luma8(), dw, dh, imageops::FilterType::Triangle);
     let mask = foreground_mask(&luma);
     let min_area = MIN_AREA_FRAC * (luma.width() * luma.height()) as f32;
 
@@ -61,12 +61,21 @@ pub fn split_photos(scan: &DynamicImage) -> Vec<Photo> {
             Some((corners.map(|(x, y)| ((x + 0.5) * scale, (y + 0.5) * scale)), angle, fill))
         })
         .collect();
-    found.sort_by(|a, b| reading_order(&a.0, &b.0));
+    sort_reading_order(&mut found);
 
+    // shortcut: layouts other than 8/16-bit RGB (gray, alpha, 16-bit gray) are flattened to 8-bit RGB; add arms if such scans appear.
+    let converted;
+    let src = match scan {
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgb16(_) => scan,
+        other => {
+            converted = DynamicImage::ImageRgb8(other.to_rgb8()); // once, not per photo
+            &converted
+        }
+    };
     found
         .into_iter()
         .filter_map(|(corners, angle_deg, fill_ratio)| {
-            let image = rectify(scan, corners, EDGE_INSET * scale)?;
+            let image = rectify(src, corners, EDGE_INSET * scale)?;
             Some(Photo { image, angle_deg, fill_ratio })
         })
         .collect()
@@ -129,9 +138,8 @@ fn rectify(scan: &DynamicImage, c: [(f32, f32); 4], inset: f32) -> Option<Dynami
     Some(match scan {
         // Keep 16-bit scans 16-bit for archival fidelity.
         DynamicImage::ImageRgb16(src) => DynamicImage::ImageRgb16(warp_to(src, &proj, w, h, Rgb([u16::MAX; 3]))),
-        DynamicImage::ImageRgb8(src) => DynamicImage::ImageRgb8(warp_to(src, &proj, w, h, Rgb([u8::MAX; 3]))),
-        // shortcut: other layouts (gray, alpha, 16-bit gray) are flattened to 8-bit RGB; add arms if such scans appear.
-        other => DynamicImage::ImageRgb8(warp_to(&other.to_rgb8(), &proj, w, h, Rgb([u8::MAX; 3]))),
+        // split_photos has already converted every other layout to 8-bit RGB.
+        _ => DynamicImage::ImageRgb8(warp_to(scan.as_rgb8()?, &proj, w, h, Rgb([u8::MAX; 3]))),
     })
 }
 
@@ -149,10 +157,19 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
-fn reading_order(a: &[(f32, f32); 4], b: &[(f32, f32); 4]) -> std::cmp::Ordering {
+/// Rows top to bottom, photos left to right within a row. A photo joins the current row when its
+/// centre is less than half the row's first photo height below that photo's centre.
+fn sort_reading_order<T>(found: &mut [([(f32, f32); 4], T, T)]) {
     let centre = |c: &[(f32, f32); 4]| (c.iter().map(|p| p.0).sum::<f32>() / 4.0, c.iter().map(|p| p.1).sum::<f32>() / 4.0);
-    let (a, b) = (centre(a), centre(b));
-    a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0))
+    found.sort_by(|a, b| centre(&a.0).1.total_cmp(&centre(&b.0).1));
+    let mut row = 0;
+    for i in 1..=found.len() {
+        let (first, half_h) = (&found[row].0, dist(found[row].0[0], found[row].0[3]) / 2.0);
+        if i == found.len() || centre(&found[i].0).1 - centre(first).1 > half_h {
+            found[row..i].sort_by(|a, b| centre(&a.0).0.total_cmp(&centre(&b.0).0));
+            row = i;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +211,33 @@ mod tests {
             assert!(rgb.pixels().all(|px| px[0] < 200), "background leaked into crop");
         }
         assert!(photos[0].image.to_rgb8().get_pixel(10, 10)[0] == 120, "reading order: top photo first");
+    }
+
+    #[test]
+    fn side_by_side_photos_are_numbered_left_to_right() {
+        let mut scan = image::RgbImage::from_pixel(1600, 800, Rgb([255, 255, 255]));
+        draw_rotated(&mut scan, 400.0, 420.0, 500.0, 350.0, 8.0, [200, 0, 0]); // left, slightly lower
+        draw_rotated(&mut scan, 1150.0, 380.0, 500.0, 350.0, -6.0, [0, 0, 200]);
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan));
+        assert_eq!(photos.len(), 2);
+        assert_eq!(photos[0].image.to_rgb8().get_pixel(10, 10)[0], 200, "left photo must come first");
+    }
+
+    #[test]
+    fn tiny_and_empty_scans_return_nothing() {
+        for (w, h) in [(0, 0), (1, 1), (3, 2)] {
+            assert!(split_photos(&DynamicImage::new_rgb8(w, h)).is_empty());
+        }
+    }
+
+    #[test]
+    fn rgba_scan_is_flattened_to_rgb8() {
+        let mut scan = image::RgbImage::from_pixel(800, 800, Rgb([255, 255, 255]));
+        draw_rotated(&mut scan, 250.0, 400.0, 300.0, 200.0, 10.0, [90, 90, 90]);
+        draw_rotated(&mut scan, 600.0, 400.0, 300.0, 200.0, -10.0, [90, 90, 90]);
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan).into_rgba8().into());
+        assert_eq!(photos.len(), 2);
+        assert!(photos.iter().all(|p| matches!(p.image, DynamicImage::ImageRgb8(_))));
     }
 
     #[test]
