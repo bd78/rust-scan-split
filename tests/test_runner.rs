@@ -1,5 +1,5 @@
 use std::path::Path;
-use image::{GenericImageView, DynamicImage, ImageReader, RgbImage, Rgb};
+use image::{GenericImageView, DynamicImage, ImageReader, Rgb};
 use imageproc::contours::find_contours;
 
 #[test]
@@ -23,14 +23,17 @@ fn test_scan_splitting() {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext = ext.to_lowercase();
             if ext == "tif" || ext == "tiff" || ext == "jpg" || ext == "jpeg" {
-                println!("Testing scan file: {}", path.display());
+                println!("\n=== Testing scan file: {} ===", path.display());
                 let img = ImageReader::open(&path).unwrap().decode().unwrap();
-                let sub_photos = isolate_and_rotate_photos(&img);
-                println!("Extracted {} photo(s)", sub_photos.len());
-                assert!(!sub_photos.is_empty(), "Should extract at least one photo");
+                let results = isolate_and_rectify_photos(&img);
+                println!("Extracted {} photo(s)", results.len());
+                assert!(!results.is_empty(), "Should extract at least one photo");
 
                 let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
-                for (i, photo) in sub_photos.into_iter().enumerate() {
+                for (i, photo) in results.into_iter().enumerate() {
+                    let (pw, ph) = photo.dimensions();
+                    println!("Part {}: {}x{} pixels", i + 1, pw, ph);
+
                     let out_path = dest_dir.join(format!("{}-part-{}.tiff", base_name, i + 1));
                     photo.save_with_format(&out_path, image::ImageFormat::Tiff).unwrap();
                     println!("Saved test output to: {}", out_path.display());
@@ -41,10 +44,21 @@ fn test_scan_splitting() {
     }
 }
 
-fn isolate_and_rotate_photos(img: &DynamicImage) -> Vec<DynamicImage> {
+fn isolate_and_rectify_photos(img: &DynamicImage) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
     let total_area = (width as f64) * (height as f64);
+
+    let corner_samples = [
+        rgb_img.get_pixel(5, 5),
+        rgb_img.get_pixel(width.saturating_sub(5), 5),
+        rgb_img.get_pixel(5, height.saturating_sub(5)),
+        rgb_img.get_pixel(width.saturating_sub(5), height.saturating_sub(5)),
+    ];
+    let avg_bg_luma: u32 = corner_samples.iter()
+        .map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3)
+        .sum::<u32>() / corner_samples.len() as u32;
+    let is_light_bg = avg_bg_luma > 200;
 
     let mut gray_img = image::GrayImage::new(width, height);
     for (x, y, p) in rgb_img.enumerate_pixels() {
@@ -52,26 +66,24 @@ fn isolate_and_rotate_photos(img: &DynamicImage) -> Vec<DynamicImage> {
         gray_img.put_pixel(x, y, image::Luma([luma as u8]));
     }
 
-    let sample_bg = rgb_img.get_pixel(5, 5);
-    let is_light_bg = (sample_bg[0] as u32 + sample_bg[1] as u32 + sample_bg[2] as u32) / 3 > 200;
-
     let mut binary_img = image::GrayImage::new(width, height);
     for (x, y, p) in gray_img.enumerate_pixels() {
         let val = p[0];
-        let is_fg = if is_light_bg {
-            val < 215
-        } else {
-            val > 40
-        };
+        let is_fg = if is_light_bg { val < 215 } else { val > 40 };
         binary_img.put_pixel(x, y, image::Luma([if is_fg { 255 } else { 0 }]));
     }
 
     let contours = find_contours::<u32>(&binary_img);
     let mut results = Vec::new();
 
-    for contour in contours {
+    let mut sorted_contours: Vec<_> = contours.into_iter().collect();
+    sorted_contours.sort_by(|a, b| {
+        b.points.len().cmp(&a.points.len())
+    });
+
+    for contour in sorted_contours {
         let points = &contour.points;
-        if points.len() < 10 {
+        if points.len() < 30 {
             continue;
         }
 
@@ -95,95 +107,85 @@ fn isolate_and_rotate_photos(img: &DynamicImage) -> Vec<DynamicImage> {
             continue;
         }
 
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        let n = points.len() as f64;
+        let mut tl = points[0];
+        let mut tr = points[0];
+        let mut br = points[0];
+        let mut bl = points[0];
+
+        let mut min_sum = i64::MAX;
+        let mut max_sum = i64::MIN;
+        let mut min_diff = i64::MAX;
+        let mut max_diff = i64::MIN;
+
         for pt in points {
-            sum_x += pt.x as f64;
-            sum_y += pt.y as f64;
+            let x = pt.x as i64;
+            let y = pt.y as i64;
+            let sum = x + y;
+            let diff = x - y;
+
+            if sum < min_sum { min_sum = sum; tl = *pt; }
+            if sum > max_sum { max_sum = sum; br = *pt; }
+            if diff < min_diff { min_diff = diff; bl = *pt; }
+            if diff > max_diff { max_diff = diff; tr = *pt; }
         }
-        let mean_x = sum_x / n;
-        let mean_y = sum_y / n;
 
-        let mut cov_xx = 0.0;
-        let mut cov_yy = 0.0;
-        let mut cov_xy = 0.0;
-        for pt in points {
-            let dx = pt.x as f64 - mean_x;
-            let dy = pt.y as f64 - mean_y;
-            cov_xx += dx * dx;
-            cov_yy += dy * dy;
-            cov_xy += dx * dy;
-        }
-        cov_xx /= n;
-        cov_yy /= n;
-        cov_xy /= n;
+        let top_w = ((tr.x as f32 - tl.x as f32).powi(2) + (tr.y as f32 - tl.y as f32).powi(2)).sqrt();
+        let bot_w = ((br.x as f32 - bl.x as f32).powi(2) + (br.y as f32 - bl.y as f32).powi(2)).sqrt();
+        let target_w = std::cmp::max(top_w as u32, bot_w as u32);
 
-        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
-        let angle_deg = angle_rad.to_degrees() as f32;
+        let left_h = ((bl.x as f32 - tl.x as f32).powi(2) + (bl.y as f32 - tl.y as f32).powi(2)).sqrt();
+        let right_h = ((br.x as f32 - tr.x as f32).powi(2) + (br.y as f32 - tr.y as f32).powi(2)).sqrt();
+        let target_h = std::cmp::max(left_h as u32, right_h as u32);
 
-        let pad = 10;
-        let crop_x = min_x.saturating_sub(pad);
-        let crop_y = min_y.saturating_sub(pad);
-        let crop_w = std::cmp::min(bw + pad * 2, width - crop_x);
-        let crop_h = std::cmp::min(bh + pad * 2, height - crop_y);
-
-        if crop_w < 50 || crop_h < 50 {
+        if target_w < 50 || target_h < 50 {
             continue;
         }
 
-        let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
+        let src_rgb = img.to_rgb8();
+        let mut rectified = image::RgbImage::new(target_w, target_h);
 
-        let final_photo = if angle_deg.abs() > 0.5 && angle_deg.abs() < 45.0 {
-            rotate_image(&cropped, -angle_deg)
-        } else {
-            cropped
-        };
+        for dy in 0..target_h {
+            let v = dy as f32 / target_h as f32;
+            for dx in 0..target_w {
+                let u = dx as f32 / target_w as f32;
 
-        results.push(final_photo);
-    }
+                let top_x = (1.0 - u) * tl.x as f32 + u * tr.x as f32;
+                let top_y = (1.0 - u) * tl.y as f32 + u * tr.y as f32;
+                let bot_x = (1.0 - u) * bl.x as f32 + u * br.x as f32;
+                let bot_y = (1.0 - u) * bl.y as f32 + u * br.y as f32;
 
-    if results.is_empty() {
-        return vec![img.clone()];
-    }
+                let sx = (1.0 - v) * top_x + v * bot_x;
+                let sy = (1.0 - v) * top_y + v * bot_y;
 
-    results
-}
+                let ix = sx.round() as i32;
+                let iy = sy.round() as i32;
 
-fn rotate_image(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
-    let (w, h) = img.dimensions();
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
-
-    let new_w = ((w as f32 * cos_a.abs()) + (h as f32 * sin_a.abs())) as u32;
-    let new_h = ((w as f32 * sin_a.abs()) + (h as f32 * cos_a.abs())) as u32;
-
-    let mut out = RgbImage::new(new_w, new_h);
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let ncx = new_w as f32 / 2.0;
-    let ncy = new_h as f32 / 2.0;
-
-    let rgb_src = img.to_rgb8();
-    let bg_color = Rgb([255, 255, 255]);
-
-    for y in 0..new_h {
-        for x in 0..new_w {
-            let dx = x as f32 - ncx;
-            let dy = y as f32 - ncy;
-
-            let src_x = (cos_a * dx + sin_a * dy + cx).round() as i32;
-            let src_y = (-sin_a * dx + cos_a * dy + cy).round() as i32;
-
-            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
-                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
-                out.put_pixel(x, y, *p);
-            } else {
-                out.put_pixel(x, y, bg_color);
+                if ix >= 0 && ix < width as i32 && iy >= 0 && iy < height as i32 {
+                    let pixel = src_rgb.get_pixel(ix as u32, iy as u32);
+                    rectified.put_pixel(dx, dy, *pixel);
+                } else {
+                    rectified.put_pixel(dx, dy, Rgb([255, 255, 255]));
+                }
             }
+        }
+
+        let (fw, fh) = rectified.dimensions();
+        let is_duplicate = results.iter().any(|existing: &DynamicImage| {
+            let (ew, eh) = existing.dimensions();
+            let size_diff = ((fw * fh) as i32 - (ew * eh) as i32).abs();
+            let aspect_fw = fw as f32 / fh as f32;
+            let aspect_ew = ew as f32 / eh as f32;
+            size_diff < ((fw * fh) / 4) as i32 && (aspect_fw - aspect_ew).abs() < 0.25
+        });
+
+        if !is_duplicate {
+            results.push(DynamicImage::ImageRgb8(rectified));
         }
     }
 
-    DynamicImage::ImageRgb8(out)
+    if results.is_empty() {
+        results.push(img.clone());
+    }
+
+    results
 }
