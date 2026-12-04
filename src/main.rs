@@ -195,8 +195,8 @@ impl ScanApp {
                         if let Ok(event) = event_res {
                             if matches!(event.kind, notify::EventKind::Create(_)) {
                                 for path in event.paths {
-                                    std::thread::sleep(Duration::from_millis(500));
                                     if is_valid_image(&path) {
+                                        wait_until_written(&path, Duration::from_millis(500));
                                         process_scan_file(&path, &dst_path, &format, &pattern, &tx);
                                     }
                                 }
@@ -220,6 +220,20 @@ impl ScanApp {
         }
         self.status_text = "Stopped".to_string();
         self.push_log(LogMessage::Info("Stopped monitoring.".to_string()));
+    }
+}
+
+/// The create event fires as soon as the scanner opens the file; a 100 MB TIFF takes seconds to
+/// write. Wait until its size stops changing between two checks (giving up after 60 checks).
+fn wait_until_written(path: &Path, interval: Duration) {
+    let mut last = None;
+    for _ in 0..60 {
+        std::thread::sleep(interval);
+        let size = std::fs::metadata(path).map(|m| m.len()).ok();
+        if size.is_some() && size == last {
+            return;
+        }
+        last = size;
     }
 }
 
@@ -452,6 +466,24 @@ impl eframe::App for ScanApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_for_a_file_that_is_still_being_written() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("scan-split-growing-{}.tif", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..10 {
+                file.write_all(&[0u8; 1000]).unwrap();
+                file.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        wait_until_written(&path, Duration::from_millis(50));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 10_000, "returned before the writer finished");
+        writer.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn save_photo_writes_every_format_and_keeps_icc() {
