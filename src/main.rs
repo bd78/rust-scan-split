@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use image::{GenericImageView, DynamicImage, ImageReader};
-use imageproc::contours::find_contours;
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader};
+use image::codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::{TiffDecoder, TiffEncoder}};
 use notify::Watcher;
 use serde::{Serialize, Deserialize};
 
@@ -240,267 +240,91 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
 
     let _ = tx.send(LogMessage::Info(format!("Processing scan: {}", filename)));
 
-    let img = match ImageReader::open(path) {
-        Ok(reader) => match reader.decode() {
-            Ok(image) => image,
-            Err(e) => {
-                let _ = tx.send(LogMessage::Error(format!("Failed to decode image {}: {}", filename, e)));
-                return;
-            }
-        },
+    let decoded = ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(image::ImageError::IoError)
+        .and_then(|r| r.decode());
+    let img = match decoded {
+        Ok(v) => v,
         Err(e) => {
-            let _ = tx.send(LogMessage::Error(format!("Failed to open file {}: {}", filename, e)));
+            let _ = tx.send(LogMessage::Error(format!("Failed to read image {}: {}", filename, e)));
             return;
         }
     };
+    // Keep the scan's ICC profile so archival colour is preserved in every output.
+    let icc = read_icc(path);
 
-    let sub_photos = isolate_and_rotate_bbox(&img, tx);
+    let sub_photos = scan_split::split_photos(&img);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
     let timestamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
 
     if sub_photos.is_empty() {
-        let _ = tx.send(LogMessage::Error(format!("No photo contours detected in {}", filename)));
+        let _ = tx.send(LogMessage::Error(format!("No photos detected in {} - check it manually", filename)));
         return;
     }
+    let _ = tx.send(LogMessage::Info(format!("Detected {} photo(s)", sub_photos.len())));
 
-    for (index, photo_img) in sub_photos.into_iter().enumerate() {
+    for (index, photo) in sub_photos.into_iter().enumerate() {
         let part_num = index + 1;
 
         let custom_name = pattern
             .replace("{name}", base_name)
-            .replace("{index}", &part_num.to_string())
+            .replace("{index}", &format!("{:02}", part_num))
             .replace("{timestamp}", &timestamp);
 
-        let (ext, img_format) = match format {
-            OutputFormat::TiffUncompressed => ("tiff", image::ImageFormat::Tiff),
-            OutputFormat::Jpeg => ("jpg", image::ImageFormat::Jpeg),
-            OutputFormat::Png => ("png", image::ImageFormat::Png),
+        let ext = match format {
+            OutputFormat::TiffUncompressed => "tiff",
+            OutputFormat::Jpeg => "jpg",
+            OutputFormat::Png => "png",
         };
 
         let out_filename = format!("{}.{}", custom_name, ext);
         let out_path = dest_dir.join(out_filename);
 
-        if let Err(e) = photo_img.save_with_format(&out_path, img_format) {
+        if let Err(e) = save_photo(&photo.image, &out_path, format, icc.as_ref()) {
             let _ = tx.send(LogMessage::Error(format!("Failed to save part {}: {}", part_num, e)));
-        } else {
-            let _ = tx.send(LogMessage::Success(format!("Saved part {}: {}", part_num, out_path.file_name().unwrap().to_string_lossy())));
+            continue;
+        }
+        let _ = tx.send(LogMessage::Success(format!(
+            "Saved part {}: {} (deskewed {:.1}°, confidence {:.2})",
+            part_num, out_path.file_name().unwrap().to_string_lossy(), photo.angle_deg, photo.fill_ratio
+        )));
+        // A clean print fills its rectangle; a low ratio usually means touching or overlapping photos.
+        if photo.fill_ratio < 0.9 {
+            let _ = tx.send(LogMessage::Error(format!(
+                "Part {} has an irregular outline (confidence {:.2}): photos may touch or overlap - review it manually",
+                part_num, photo.fill_ratio
+            )));
         }
     }
 }
 
-/// Robust rotated bounding box extraction & rotation (Lightcraft / Light-room style orientation deskew + axis-aligned bounding box crop)
-fn isolate_and_rotate_bbox(img: &DynamicImage, tx: &crossbeam_channel::Sender<LogMessage>) -> Vec<DynamicImage> {
-    let (width, height) = img.dimensions();
-    let rgb_img = img.to_rgb8();
-    let total_area = (width as f64) * (height as f64);
-
-    let corner_samples = [
-        rgb_img.get_pixel(5, 5),
-        rgb_img.get_pixel(width.saturating_sub(5), 5),
-        rgb_img.get_pixel(5, height.saturating_sub(5)),
-        rgb_img.get_pixel(width.saturating_sub(5), height.saturating_sub(5)),
-    ];
-    let avg_bg_luma: u32 = corner_samples.iter()
-        .map(|p| (p[0] as u32 * 30 + p[1] as u32 * 59 + p[2] as u32 * 11) / 100)
-        .sum::<u32>() / corner_samples.len() as u32;
-    let is_light_bg = avg_bg_luma > 200;
-
-    let mut gray_img = image::GrayImage::new(width, height);
-    for (x, y, p) in rgb_img.enumerate_pixels() {
-        let luma = (p[0] as u32 * 30 + p[1] as u32 * 59 + p[2] as u32 * 11) / 100;
-        gray_img.put_pixel(x, y, image::Luma([luma as u8]));
+fn read_icc(path: &Path) -> Option<Vec<u8>> {
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    if reader.format() == Some(image::ImageFormat::Tiff) {
+        // image 0.25's TIFF decoder loses the ICC tag once ImageReader applies its limits; a bare
+        // TiffDecoder only parses the header here, the pixels are decoded (with limits) elsewhere.
+        let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        return TiffDecoder::new(file).ok()?.icc_profile().ok().flatten();
     }
-
-    let mut binary_img = image::GrayImage::new(width, height);
-    for (x, y, p) in gray_img.enumerate_pixels() {
-        let val = p[0];
-        let is_fg = if is_light_bg { val < 215 } else { val > 40 };
-        binary_img.put_pixel(x, y, image::Luma([if is_fg { 255 } else { 0 }]));
-    }
-
-    let contours = find_contours::<u32>(&binary_img);
-    let _ = tx.send(LogMessage::Info(format!("Detected {} contours", contours.len())));
-
-    let mut results = Vec::new();
-    let mut sorted_contours: Vec<_> = contours.into_iter().collect();
-    sorted_contours.sort_by(|a, b| {
-        b.points.len().cmp(&a.points.len())
-    });
-
-    for contour in sorted_contours {
-        let points = &contour.points;
-        if points.len() < 30 {
-            continue;
-        }
-
-        let mut min_x = width;
-        let mut max_x = 0;
-        let mut min_y = height;
-        let mut max_y = 0;
-
-        for pt in points {
-            if pt.x < min_x { min_x = pt.x; }
-            if pt.x > max_x { max_x = pt.x; }
-            if pt.y < min_y { min_y = pt.y; }
-            if pt.y > max_y { max_y = pt.y; }
-        }
-
-        let bw = max_x - min_x;
-        let bh = max_y - min_y;
-        let area = (bw * bh) as f64;
-
-        if area < total_area * 0.02 || area > total_area * 0.95 {
-            continue;
-        }
-
-        // Compute exact tilt angle via PCA covariance matrix of contour points
-        let n = points.len() as f64;
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        for pt in points {
-            sum_x += pt.x as f64;
-            sum_y += pt.y as f64;
-        }
-        let cx = sum_x / n;
-        let cy = sum_y / n;
-
-        let mut cov_xx = 0.0;
-        let mut cov_yy = 0.0;
-        let mut cov_xy = 0.0;
-        for pt in points {
-            let dx = pt.x as f64 - cx;
-            let dy = pt.y as f64 - cy;
-            cov_xx += dx * dx;
-            cov_yy += dy * dy;
-            cov_xy += dx * dy;
-        }
-        cov_xx /= n;
-        cov_yy /= n;
-        cov_xy /= n;
-
-        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
-        let mut angle_deg = angle_rad.to_degrees() as f32;
-
-        if angle_deg > 45.0 {
-            angle_deg -= 90.0;
-        } else if angle_deg < -45.0 {
-            angle_deg += 90.0;
-        }
-
-        // Add generous padding around the photo bounding box to guarantee full coverage
-        let pad = 25u32;
-        let c_min_x = min_x.saturating_sub(pad);
-        let c_min_y = min_y.saturating_sub(pad);
-        let c_max_x = std::cmp::min(max_x + pad, width);
-        let c_max_y = std::cmp::min(max_y + pad, height);
-        let c_w = c_max_x - c_min_x;
-        let c_h = c_max_y - c_min_y;
-
-        if c_w < 50 || c_h < 50 {
-            continue;
-        }
-
-        let cropped = img.crop_imm(c_min_x, c_min_y, c_w, c_h);
-
-        // Rotate by the exact deskew angle around center (with white background fill for any tiny corner gaps)
-        let deskewed = if angle_deg.abs() > 0.3 && angle_deg.abs() < 45.0 {
-            rotate_full_coverage(&cropped, -angle_deg)
-        } else {
-            cropped
-        };
-
-        // Strict deduplication check
-        let (fw, fh) = deskewed.dimensions();
-        let is_duplicate = results.iter().any(|existing: &DynamicImage| {
-            let (ew, eh) = existing.dimensions();
-            let size_diff = ((fw * fh) as i32 - (ew * eh) as i32).abs();
-            let aspect_fw = fw as f32 / fh as f32;
-            let aspect_ew = ew as f32 / eh as f32;
-            size_diff < ((fw * fh) / 4) as i32 && (aspect_fw - aspect_ew).abs() < 0.25
-        });
-
-        if !is_duplicate {
-            results.push(deskewed);
-        }
-    }
-
-    if results.is_empty() {
-        results.push(img.clone());
-    }
-
-    results
+    reader.into_decoder().ok()?.icc_profile().ok().flatten()
 }
 
-/// Rotates image around center with full coverage (no clipping or truncation)
-fn rotate_full_coverage(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
-    let (w, h) = img.dimensions();
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos().abs();
-    let sin_a = rad.sin().abs();
-
-    // Canvas size big enough to hold the entire rotated photo without clipping any edge
-    let new_w = ((w as f32 * cos_a) + (h as f32 * sin_a)) as u32;
-    let new_h = ((w as f32 * sin_a) + (h as f32 * cos_a)) as u32;
-
-    let mut out = image::RgbImage::new(new_w, new_h);
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let ncx = new_w as f32 / 2.0;
-    let ncy = new_h as f32 / 2.0;
-
-    let rgb_src = img.to_rgb8();
-    let bg_color = image::Rgb([255, 255, 255]);
-
-    for y in 0..new_h {
-        for x in 0..new_w {
-            let dx = x as f32 - ncx;
-            let dy = y as f32 - ncy;
-
-            let src_x = (rad.cos() * dx + rad.sin() * dy + cx).round() as i32;
-            let src_y = (-rad.sin() * dx + rad.cos() * dy + cy).round() as i32;
-
-            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
-                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
-                out.put_pixel(x, y, *p);
-            } else {
-                out.put_pixel(x, y, bg_color);
-            }
+fn save_photo(img: &DynamicImage, path: &Path, format: &OutputFormat, icc: Option<&Vec<u8>>) -> image::ImageResult<()> {
+    fn write(img: &DynamicImage, mut enc: impl ImageEncoder, icc: Option<&Vec<u8>>) -> image::ImageResult<()> {
+        if let Some(profile) = icc {
+            let _ = enc.set_icc_profile(profile.clone()); // encoders without ICC support still write the pixels
         }
+        img.write_with_encoder(enc)
     }
-
-    // Now crop tightly to the non-white content bounds (ensuring 100% full coverage of the photo without outer background padding)
-    let mut min_x = new_w;
-    let mut max_x = 0;
-    let mut min_y = new_h;
-    let mut max_y = 0;
-
-    for y in 0..new_h {
-        for x in 0..new_w {
-            let p = out.get_pixel(x, y);
-            if p[0] < 250 || p[1] < 250 || p[2] < 250 {
-                if x < min_x { min_x = x; }
-                if x > max_x { max_x = x; }
-                if y < min_y { min_y = y; }
-                if y > max_y { max_y = y; }
-            }
-        }
+    let out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    match format {
+        OutputFormat::TiffUncompressed => write(img, TiffEncoder::new(out), icc),
+        OutputFormat::Png => write(img, PngEncoder::new(out), icc),
+        // JPEG is 8-bit only, so 16-bit scans are reduced here.
+        OutputFormat::Jpeg => write(&DynamicImage::ImageRgb8(img.to_rgb8()), JpegEncoder::new_with_quality(out, 95), icc),
     }
-
-    if min_x < max_x && min_y < max_y {
-        let pad = 2u32;
-        let p_min_x = min_x.saturating_sub(pad);
-        let p_min_y = min_y.saturating_sub(pad);
-        let p_max_x = std::cmp::min(max_x + pad + 1, new_w);
-        let p_max_y = std::cmp::min(max_y + pad + 1, new_h);
-        let crop_w = p_max_x - p_min_x;
-        let crop_h = p_max_y - p_min_y;
-
-        let dyn_full = DynamicImage::ImageRgb8(out);
-        return dyn_full.crop_imm(p_min_x, p_min_y, crop_w, crop_h);
-    }
-
-    DynamicImage::ImageRgb8(out)
 }
 
 impl eframe::App for ScanApp {
@@ -622,5 +446,30 @@ impl eframe::App for ScanApp {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_photo_writes_every_format_and_keeps_icc() {
+        let dir = std::env::temp_dir().join(format!("scan-split-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 16-bit input exercises the JPEG down-conversion; any bytes work as a stand-in profile.
+        let img = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(8, 6, image::Rgb([40000u16, 20000, 1000])));
+        let icc = b"dummy-icc-profile".to_vec();
+
+        for (format, ext) in [(OutputFormat::TiffUncompressed, "tiff"), (OutputFormat::Png, "png"), (OutputFormat::Jpeg, "jpg")] {
+            let path = dir.join(format!("out.{ext}"));
+            save_photo(&img, &path, &format, Some(&icc)).unwrap();
+
+            // Round-trips through the app's own reader, so the input side is covered too.
+            assert_eq!(read_icc(&path), Some(icc.clone()), "{ext} lost the ICC profile");
+            let back = ImageReader::open(&path).unwrap().with_guessed_format().unwrap().decode().unwrap();
+            assert_eq!((back.width(), back.height()), (8, 6), "{ext} size");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
