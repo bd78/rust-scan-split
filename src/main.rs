@@ -145,6 +145,11 @@ impl ScanApp {
             self.status_text = "Error: Source or Destination path does not exist.".to_string();
             return;
         }
+        // Outputs written into the watched folder would be picked up and split again, forever.
+        if src.canonicalize().ok() == dst.canonicalize().ok() {
+            self.status_text = "Error: Destination must be a different folder from Source.".to_string();
+            return;
+        }
 
         self.is_running.store(true, std::sync::atomic::Ordering::SeqCst);
         self.status_text = "Running - Monitoring for scans...".to_string();
@@ -182,6 +187,9 @@ impl ScanApp {
 
             if let Ok(entries) = std::fs::read_dir(&src_path) {
                 for entry in entries.flatten() {
+                    if !is_running.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
                     let path = entry.path();
                     if is_valid_image(&path) {
                         process_scan_file(&path, &dst_path, &format, &pattern, &tx);
@@ -193,12 +201,16 @@ impl ScanApp {
                 crossbeam_channel::select! {
                     recv(watcher_rx) -> event_res => {
                         if let Ok(event) = event_res {
-                            if matches!(event.kind, notify::EventKind::Create(_)) {
-                                for path in event.paths {
-                                    if is_valid_image(&path) {
-                                        wait_until_written(&path, Duration::from_millis(500));
-                                        process_scan_file(&path, &dst_path, &format, &pattern, &tx);
-                                    }
+                            use notify::event::{EventKind, ModifyKind, RenameMode};
+                            // Scanner software may write a temp file and rename it when done.
+                            let is_new_file = matches!(
+                                event.kind,
+                                EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+                            );
+                            // A rename event lists [from, to]; the final name is the last path.
+                            if let Some(path) = event.paths.last().filter(|_| is_new_file) {
+                                if is_valid_image(path) && wait_until_written(path, Duration::from_millis(500), &is_running) {
+                                    process_scan_file(path, &dst_path, &format, &pattern, &tx);
                                 }
                             }
                         }
@@ -213,34 +225,49 @@ impl ScanApp {
     }
 
     fn stop_monitoring(&mut self) {
+        // No join here: the worker may be mid-split for seconds and the window would freeze.
+        // update() clears the handle once the worker has exited.
         self.is_running.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.status_text = "Stopping...".to_string();
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
-        }
-        self.status_text = "Stopped".to_string();
-        self.push_log(LogMessage::Info("Stopped monitoring.".to_string()));
+        self.status_text = "Stopping (finishing the current scan)...".to_string();
     }
 }
 
 /// The create event fires as soon as the scanner opens the file; a 100 MB TIFF takes seconds to
-/// write. Wait until its size stops changing between two checks (giving up after 60 checks).
-fn wait_until_written(path: &Path, interval: Duration) {
+/// write. Waits until its size stops changing between two checks (giving up after 60 checks).
+/// Returns false when the file should not be processed: it disappeared, or Stop was pressed.
+fn wait_until_written(path: &Path, interval: Duration, is_running: &std::sync::atomic::AtomicBool) -> bool {
     let mut last = None;
     for _ in 0..60 {
-        std::thread::sleep(interval);
-        let size = std::fs::metadata(path).map(|m| m.len()).ok();
-        if size.is_some() && size == last {
-            return;
+        if !is_running.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
         }
-        last = size;
+        std::thread::sleep(interval);
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        if last == Some(meta.len()) {
+            return true;
+        }
+        last = Some(meta.len());
     }
+    true
+}
+
+/// Scans already split into a destination, one file name per line, so Start does not redo them.
+const DONE_LOG: &str = ".scan-split-done";
+
+fn already_split(dest_dir: &Path, filename: &str) -> bool {
+    std::fs::read_to_string(dest_dir.join(DONE_LOG)).is_ok_and(|log| log.lines().any(|l| l == filename))
+}
+
+fn mark_split(dest_dir: &Path, filename: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dest_dir.join(DONE_LOG))?;
+    writeln!(log, "{filename}")
 }
 
 fn is_valid_image(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext = ext.to_lowercase();
-        ext == "jpg" || ext == "jpeg" || ext == "tiff" || ext == "tif"
+        matches!(ext.as_str(), "jpg" | "jpeg" | "tif" | "tiff" | "png" | "bmp")
     } else {
         false
     }
@@ -252,6 +279,13 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
         None => return,
     };
 
+    if already_split(dest_dir, filename) {
+        let _ = tx.send(LogMessage::Info(format!(
+            "Skipping {}: already split (delete its line from {} in the destination to redo it)",
+            filename, DONE_LOG
+        )));
+        return;
+    }
     let _ = tx.send(LogMessage::Info(format!("Processing scan: {}", filename)));
 
     let decoded = ImageReader::open(path)
@@ -279,6 +313,7 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
     }
     let _ = tx.send(LogMessage::Info(format!("Detected {} photo(s)", sub_photos.len())));
 
+    let mut all_saved = true;
     for (index, photo) in sub_photos.into_iter().enumerate() {
         let part_num = index + 1;
 
@@ -298,6 +333,7 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
 
         if let Err(e) = save_photo(&photo.image, &out_path, format, icc.as_ref()) {
             let _ = tx.send(LogMessage::Error(format!("Failed to save part {}: {}", part_num, e)));
+            all_saved = false;
             continue;
         }
         let _ = tx.send(LogMessage::Success(format!(
@@ -310,6 +346,12 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
                 "Part {} has an irregular outline (confidence {:.2}): photos may touch or overlap - review it manually",
                 part_num, photo.fill_ratio
             )));
+        }
+    }
+    // Only a fully saved scan is marked, so a failed one is retried on the next Start.
+    if all_saved {
+        if let Err(e) = mark_split(dest_dir, filename) {
+            let _ = tx.send(LogMessage::Error(format!("Could not record {} as done: {}", filename, e)));
         }
     }
 }
@@ -345,6 +387,16 @@ impl eframe::App for ScanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(msg) = self.log_receiver.try_recv() {
             self.push_log(msg);
+        }
+        // Also covers a worker that exited on its own (e.g. the folder could not be watched).
+        if self.worker_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            self.worker_handle = None;
+            self.is_running.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.status_text = "Stopped".to_string();
+        }
+        if self.worker_handle.is_some() {
+            // Show worker logs as they arrive, not only when the mouse moves.
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -428,10 +480,10 @@ impl eframe::App for ScanApp {
                         if ui.button("⏹ Stop Process").clicked() {
                             self.stop_monitoring();
                         }
-                    } else {
-                        if ui.button("▶ Start Process").clicked() {
-                            self.start_monitoring();
-                        }
+                    } else if self.worker_handle.is_some() {
+                        ui.add_enabled(false, egui::Button::new("⏳ Stopping..."));
+                    } else if ui.button("▶ Start Process").clicked() {
+                        self.start_monitoring();
                     }
                 });
             });
@@ -479,10 +531,32 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(30));
             }
         });
-        wait_until_written(&path, Duration::from_millis(50));
+        let running = std::sync::atomic::AtomicBool::new(true);
+        assert!(wait_until_written(&path, Duration::from_millis(50), &running));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 10_000, "returned before the writer finished");
         writer.join().unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn wait_gives_up_on_missing_file_or_stop() {
+        let running = std::sync::atomic::AtomicBool::new(true);
+        let missing = std::env::temp_dir().join("scan-split-no-such-file.tif");
+        assert!(!wait_until_written(&missing, Duration::from_millis(1), &running), "renamed-away file");
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!wait_until_written(Path::new("Cargo.toml"), Duration::from_secs(60), &running), "Stop pressed");
+    }
+
+    #[test]
+    fn done_log_marks_and_skips_scans() {
+        let dir = std::env::temp_dir().join(format!("scan-split-done-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!already_split(&dir, "a.tif"));
+        mark_split(&dir, "a.tif").unwrap();
+        mark_split(&dir, "b.tif").unwrap();
+        assert!(already_split(&dir, "a.tif") && already_split(&dir, "b.tif"));
+        assert!(!already_split(&dir, "a.ti"), "whole names only");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
