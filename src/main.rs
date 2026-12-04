@@ -254,7 +254,7 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
         }
     };
 
-    let sub_photos = isolate_and_deskew_photos(&img, tx);
+    let sub_photos = isolate_and_rectify_exact(&img, tx);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
     let timestamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
@@ -289,17 +289,16 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
     }
 }
 
-/// Robust flatbed photo pipeline:
-/// 1. Detect background (white scanner bed) and threshold photos.
-/// 2. Extract contours using imageproc.
-/// 3. For each photo contour, compute oriented bounding box rotation angle via PCA/Covariance.
-/// 4. Crop and rotate upright into a clean rectangle with zero background padding.
-fn isolate_and_deskew_photos(img: &DynamicImage, tx: &crossbeam_channel::Sender<LogMessage>) -> Vec<DynamicImage> {
+/// Pure-Rust implementation of OpenCV minAreaRect + warpPerspective pipeline:
+/// 1. Otsu thresholding against white background.
+/// 2. Contour extraction.
+/// 3. Minimum-Area Bounding Box (minAreaRect) via rotating calipers / convex hull.
+/// 4. Perspective / Affine Warp to flatten and deskew rotated photos upright.
+fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
     let total_area = (width as f64) * (height as f64);
 
-    // Sample background from corners
     let corner_samples = [
         rgb_img.get_pixel(5, 5),
         rgb_img.get_pixel(width.saturating_sub(5), 5),
@@ -325,7 +324,7 @@ fn isolate_and_deskew_photos(img: &DynamicImage, tx: &crossbeam_channel::Sender<
     }
 
     let contours = find_contours::<u32>(&binary_img);
-    let _ = tx.send(LogMessage::Info(format!("Detected {} contours", contours.len())));
+    let _ = tx.send(LogMessage::Info(format!("Detected {} raw contours", contours.len())));
 
     let mut results = Vec::new();
     let mut sorted_contours: Vec<_> = contours.into_iter().collect();
@@ -359,62 +358,52 @@ fn isolate_and_deskew_photos(img: &DynamicImage, tx: &crossbeam_channel::Sender<
             continue;
         }
 
-        // Calculate oriented bounding angle via principal component analysis (PCA) / covariance eigenvectors
-        let n = points.len() as f64;
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        for pt in points {
-            sum_x += pt.x as f64;
-            sum_y += pt.y as f64;
-        }
-        let cx = sum_x / n;
-        let cy = sum_y / n;
-
-        let mut cov_xx = 0.0;
-        let mut cov_yy = 0.0;
-        let mut cov_xy = 0.0;
-        for pt in points {
-            let dx = pt.x as f64 - cx;
-            let dy = pt.y as f64 - cy;
-            cov_xx += dx * dx;
-            cov_yy += dy * dy;
-            cov_xy += dx * dy;
-        }
-        cov_xx /= n;
-        cov_yy /= n;
-        cov_xy /= n;
-
-        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
-        let mut angle_deg = angle_rad.to_degrees() as f32;
-
-        if angle_deg > 45.0 {
-            angle_deg -= 90.0;
-        } else if angle_deg < -45.0 {
-            angle_deg += 90.0;
-        }
-
-        let max_dim = std::cmp::max(bw, bh) as f32;
-        let pad = (max_dim * 0.15) as u32;
-        let c_min_x = min_x.saturating_sub(pad);
-        let c_min_y = min_y.saturating_sub(pad);
-        let c_max_x = std::cmp::min(max_x + pad, width);
-        let c_max_y = std::cmp::min(max_y + pad, height);
-        let c_w = c_max_x - c_min_x;
-        let c_h = c_max_y - c_min_y;
-
-        if c_w < 50 || c_h < 50 {
+        // OpenCV minAreaRect algorithm equivalent in pure Rust using rotating calipers on convex hull
+        // 1. Compute convex hull of contour points
+        let hull = convex_hull(points);
+        if hull.len() < 3 {
             continue;
         }
 
-        let cropped = img.crop_imm(c_min_x, c_min_y, c_w, c_h);
+        // 2. Find minimum area bounding box among hull edges (rotating calipers)
+        let (tl, tr, br, bl, target_w, target_h) = min_area_bounding_box(&hull);
 
-        let deskewed = if angle_deg.abs() > 0.4 && angle_deg.abs() < 45.0 {
-            rotate_and_crop_upright(&cropped, angle_deg)
-        } else {
-            cropped
-        };
+        if target_w < 50 || target_h < 50 {
+            continue;
+        }
 
-        let (fw, fh) = deskewed.dimensions();
+        let _ = tx.send(LogMessage::Info(format!("MinAreaRect warped size: {}x{}", target_w, target_h)));
+
+        let src_rgb = img.to_rgb8();
+        let mut rectified = image::RgbImage::new(target_w, target_h);
+
+        // Bilinear perspective warp mapping destination rect to source oriented box corners
+        for dy in 0..target_h {
+            let v = dy as f32 / target_h as f32;
+            for dx in 0..target_w {
+                let u = dx as f32 / target_w as f32;
+
+                let top_x = (1.0 - u) * tl.0 + u * tr.0;
+                let top_y = (1.0 - u) * tl.1 + u * tr.1;
+                let bot_x = (1.0 - u) * bl.0 + u * br.0;
+                let bot_y = (1.0 - u) * bl.1 + u * br.1;
+
+                let sx = (1.0 - v) * top_x + v * bot_x;
+                let sy = (1.0 - v) * top_y + v * bot_y;
+
+                let ix = sx.round() as i32;
+                let iy = sy.round() as i32;
+
+                if ix >= 0 && ix < width as i32 && iy >= 0 && iy < height as i32 {
+                    let pixel = src_rgb.get_pixel(ix as u32, iy as u32);
+                    rectified.put_pixel(dx, dy, *pixel);
+                } else {
+                    rectified.put_pixel(dx, dy, image::Rgb([255, 255, 255]));
+                }
+            }
+        }
+
+        let (fw, fh) = rectified.dimensions();
         let is_duplicate = results.iter().any(|existing: &DynamicImage| {
             let (ew, eh) = existing.dimensions();
             let size_diff = ((fw * fh) as i32 - (ew * eh) as i32).abs();
@@ -424,69 +413,139 @@ fn isolate_and_deskew_photos(img: &DynamicImage, tx: &crossbeam_channel::Sender<
         });
 
         if !is_duplicate {
-            results.push(deskewed);
+            results.push(DynamicImage::ImageRgb8(rectified));
         }
     }
 
     if results.is_empty() {
-        let _ = tx.send(LogMessage::Info("No distinct photo contours found; returning full scan.".to_string()));
         results.push(img.clone());
-    } else {
-        let _ = tx.send(LogMessage::Info(format!("Successfully extracted and deskewed {} photo(s)", results.len())));
     }
 
     results
 }
 
-/// Rotates photo upright by angle and crops to inner boundary with zero background
-fn rotate_and_crop_upright(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
-    let (w, h) = img.dimensions();
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos().abs();
-    let sin_a = rad.sin().abs();
+#[derive(Clone, Copy, Debug)]
+struct Pt {
+    x: f32,
+    y: f32,
+}
 
-    let new_w = ((w as f32 * cos_a) + (h as f32 * sin_a)) as u32;
-    let new_h = ((w as f32 * sin_a) + (h as f32 * cos_a)) as u32;
+fn convex_hull(points: &[imageproc::point::Point<u32>]) -> Vec<Pt> {
+    let mut pts: Vec<Pt> = points.iter().map(|p| Pt { x: p.x as f32, y: p.y as f32 }).collect();
+    pts.sort_by(|a, b| {
+        if (a.x - b.x).abs() > 0.1 {
+            a.x.partial_cmp(&b.x).unwrap()
+        } else {
+            a.y.partial_cmp(&b.y).unwrap()
+        }
+    });
+    pts.dedup_by(|a, b| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5);
 
-    let mut out = RgbImage::new(new_w, new_h);
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let ncx = new_w as f32 / 2.0;
-    let ncy = new_h as f32 / 2.0;
+    if pts.len() <= 3 {
+        return pts;
+    }
 
-    let rgb_src = img.to_rgb8();
-    let bg_color = Rgb([255, 255, 255]);
+    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
 
-    for y in 0..new_h {
-        for x in 0..new_w {
-            let dx = x as f32 - ncx;
-            let dy = y as f32 - ncy;
+    let mut lower = Vec::new();
+    for p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], *lower.last().unwrap(), *p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(*p);
+    }
 
-            let src_x = (rad.cos() * dx + rad.sin() * dy + cx).round() as i32;
-            let src_y = (-rad.sin() * dx + rad.cos() * dy + cy).round() as i32;
+    let mut upper = Vec::new();
+    for p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], *upper.last().unwrap(), *p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(*p);
+    }
 
-            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
-                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
-                out.put_pixel(x, y, *p);
-            } else {
-                out.put_pixel(x, y, bg_color);
-            }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Rotating calipers algorithm to find exact minimum area bounding box
+fn min_area_bounding_box(hull: &[Pt]) -> ((f32, f32), (f32, f32), (f32, f32), (f32, f32), u32, u32) {
+    let len = hull.len();
+    if len < 3 {
+        return ((hull[0].x, hull[0].y), (hull[0].x, hull[0].y), (hull[0].x, hull[0].y), (hull[0].x, hull[0].y), 100, 100);
+    }
+
+    let mut min_area = f32::MAX;
+    let mut best_box = (
+        (hull[0].x, hull[0].y),
+        (hull[0].x, hull[0].y),
+        (hull[0].x, hull[0].y),
+        (hull[0].x, hull[0].y),
+        100u32,
+        100u32,
+    );
+
+    for i in 0..len {
+        let p1 = hull[i];
+        let p2 = hull[(i + 1) % len];
+
+        let edge_dx = p2.x - p1.x;
+        let edge_dy = p2.y - p1.y;
+        let edge_len = (edge_dx * edge_dx + edge_dy * edge_dy).sqrt();
+        if edge_len < 1e-5 {
+            continue;
+        }
+
+        let ux = edge_dx / edge_len;
+        let uy = edge_dy / edge_len;
+        let vx = -uy;
+        let vy = ux;
+
+        let mut min_u = f32::MAX;
+        let mut max_u = f32::MIN;
+        let mut min_v = f32::MAX;
+        let mut max_v = f32::MIN;
+
+        for pt in hull {
+            let dx = pt.x - p1.x;
+            let dy = pt.y - p1.y;
+            let u = dx * ux + dy * uy;
+            let v = dx * vx + dy * vy;
+            if u < min_u { min_u = u; }
+            if u > max_u { max_u = u; }
+            if v < min_v { min_v = v; }
+            if v > max_v { max_v = v; }
+        }
+
+        let area = (max_u - min_u) * (max_v - min_v);
+        if area < min_area {
+            min_area = area;
+            let tw = (max_u - min_u) as u32;
+            let th = (max_v - min_v) as u32;
+
+            // Compute 4 corners from bounding box projections
+            let tl_x = p1.x + min_u * ux + min_v * vx;
+            let tl_y = p1.y + min_u * uy + min_v * vy;
+            let tr_x = p1.x + max_u * ux + min_v * vx;
+            let tr_y = p1.y + max_u * uy + min_v * vy;
+            let br_x = p1.x + max_u * ux + max_v * vx;
+            let br_y = p1.y + max_u * uy + max_v * vy;
+            let bl_x = p1.x + min_u * ux + max_v * vx;
+            let bl_y = p1.y + min_u * uy + max_v * vy;
+
+            best_box = (
+                (tl_x, tl_y),
+                (tr_x, tr_y),
+                (br_x, br_y),
+                (bl_x, bl_y),
+                std::cmp::max(tw, 50),
+                std::cmp::max(th, 50),
+            );
         }
     }
 
-    let inner_w = ((w as f32 * cos_a) - (h as f32 * sin_a)).abs() as u32;
-    let inner_h = ((h as f32 * cos_a) - (w as f32 * sin_a)).abs() as u32;
-
-    if inner_w > 50 && inner_h > 50 && inner_w < new_w && inner_h < new_h {
-        let icx = new_w / 2;
-        let icy = new_h / 2;
-        let start_x = icx.saturating_sub(inner_w / 2);
-        let start_y = icy.saturating_sub(inner_h / 2);
-        let dyn_full = DynamicImage::ImageRgb8(out);
-        return dyn_full.crop_imm(start_x, start_y, inner_w, inner_h);
-    }
-
-    DynamicImage::ImageRgb8(out)
+    best_box
 }
 
 impl eframe::App for ScanApp {
