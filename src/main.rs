@@ -254,7 +254,7 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
         }
     };
 
-    let sub_photos = isolate_and_rectify_exact(&img, tx);
+    let sub_photos = isolate_and_rotate_bbox(&img, tx);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
     let timestamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
@@ -289,8 +289,8 @@ fn process_scan_file(path: &Path, dest_dir: &Path, format: &OutputFormat, patter
     }
 }
 
-/// Precise 4-corner perspective rectification with full coverage (no clipping of photo edges)
-fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<LogMessage>) -> Vec<DynamicImage> {
+/// Robust rotated bounding box extraction & rotation (Lightcraft / Light-room style orientation deskew + axis-aligned bounding box crop)
+fn isolate_and_rotate_bbox(img: &DynamicImage, tx: &crossbeam_channel::Sender<LogMessage>) -> Vec<DynamicImage> {
     let (width, height) = img.dimensions();
     let rgb_img = img.to_rgb8();
     let total_area = (width as f64) * (height as f64);
@@ -306,10 +306,16 @@ fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<
         .sum::<u32>() / corner_samples.len() as u32;
     let is_light_bg = avg_bg_luma > 200;
 
-    let mut binary_img = image::GrayImage::new(width, height);
+    let mut gray_img = image::GrayImage::new(width, height);
     for (x, y, p) in rgb_img.enumerate_pixels() {
         let luma = (p[0] as u32 * 30 + p[1] as u32 * 59 + p[2] as u32 * 11) / 100;
-        let is_fg = if is_light_bg { luma < 215 } else { luma > 40 };
+        gray_img.put_pixel(x, y, image::Luma([luma as u8]));
+    }
+
+    let mut binary_img = image::GrayImage::new(width, height);
+    for (x, y, p) in gray_img.enumerate_pixels() {
+        let val = p[0];
+        let is_fg = if is_light_bg { val < 215 } else { val > 40 };
         binary_img.put_pixel(x, y, image::Luma([if is_fg { 255 } else { 0 }]));
     }
 
@@ -348,59 +354,64 @@ fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<
             continue;
         }
 
-        let hull = convex_hull(points);
-        if hull.len() < 3 {
+        // Compute exact tilt angle via PCA covariance matrix of contour points
+        let n = points.len() as f64;
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        for pt in points {
+            sum_x += pt.x as f64;
+            sum_y += pt.y as f64;
+        }
+        let cx = sum_x / n;
+        let cy = sum_y / n;
+
+        let mut cov_xx = 0.0;
+        let mut cov_yy = 0.0;
+        let mut cov_xy = 0.0;
+        for pt in points {
+            let dx = pt.x as f64 - cx;
+            let dy = pt.y as f64 - cy;
+            cov_xx += dx * dx;
+            cov_yy += dy * dy;
+            cov_xy += dx * dy;
+        }
+        cov_xx /= n;
+        cov_yy /= n;
+        cov_xy /= n;
+
+        let angle_rad = 0.5 * (2.0 * cov_xy).atan2(cov_xx - cov_yy);
+        let mut angle_deg = angle_rad.to_degrees() as f32;
+
+        if angle_deg > 45.0 {
+            angle_deg -= 90.0;
+        } else if angle_deg < -45.0 {
+            angle_deg += 90.0;
+        }
+
+        // Add generous padding around the photo bounding box to guarantee full coverage
+        let pad = 25u32;
+        let c_min_x = min_x.saturating_sub(pad);
+        let c_min_y = min_y.saturating_sub(pad);
+        let c_max_x = std::cmp::min(max_x + pad, width);
+        let c_max_y = std::cmp::min(max_y + pad, height);
+        let c_w = c_max_x - c_min_x;
+        let c_h = c_max_y - c_min_y;
+
+        if c_w < 50 || c_h < 50 {
             continue;
         }
 
-        let (mut tl, mut tr, mut br, mut bl, mut target_w, mut target_h) = min_area_bounding_box(&hull);
+        let cropped = img.crop_imm(c_min_x, c_min_y, c_w, c_h);
 
-        if target_w < 50 || target_h < 50 {
-            continue;
-        }
+        // Rotate by the exact deskew angle around center (with white background fill for any tiny corner gaps)
+        let deskewed = if angle_deg.abs() > 0.3 && angle_deg.abs() < 45.0 {
+            rotate_full_coverage(&cropped, -angle_deg)
+        } else {
+            cropped
+        };
 
-        // Add generous safety margin (+5% outward expansion) to ensure full coverage without clipping photo edges
-        let margin = 1.05;
-        let cx = (tl.0 + tr.0 + br.0 + bl.0) / 4.0;
-        let cy = (tl.1 + tr.1 + br.1 + bl.1) / 4.0;
-
-        tl = (cx + (tl.0 - cx) * margin, cy + (tl.1 - cy) * margin);
-        tr = (cx + (tr.0 - cx) * margin, cy + (tr.1 - cy) * margin);
-        br = (cx + (br.0 - cx) * margin, cy + (br.1 - cy) * margin);
-        bl = (cx + (bl.0 - cx) * margin, cy + (bl.1 - cy) * margin);
-
-        target_w = (target_w as f32 * margin as f32) as u32;
-        target_h = (target_h as f32 * margin as f32) as u32;
-
-        let src_rgb = img.to_rgb8();
-        let mut rectified = image::RgbImage::new(target_w, target_h);
-
-        for dy in 0..target_h {
-            let v = dy as f32 / target_h as f32;
-            for dx in 0..target_w {
-                let u = dx as f32 / target_w as f32;
-
-                let top_x = (1.0 - u) * tl.0 + u * tr.0;
-                let top_y = (1.0 - u) * tl.1 + u * tr.1;
-                let bot_x = (1.0 - u) * bl.0 + u * br.0;
-                let bot_y = (1.0 - u) * bl.1 + u * br.1;
-
-                let sx = (1.0 - v) * top_x + v * bot_x;
-                let sy = (1.0 - v) * top_y + v * bot_y;
-
-                let ix = sx.round() as i32;
-                let iy = sy.round() as i32;
-
-                if ix >= 0 && ix < width as i32 && iy >= 0 && iy < height as i32 {
-                    let pixel = src_rgb.get_pixel(ix as u32, iy as u32);
-                    rectified.put_pixel(dx, dy, *pixel);
-                } else {
-                    rectified.put_pixel(dx, dy, image::Rgb([255, 255, 255]));
-                }
-            }
-        }
-
-        let (fw, fh) = rectified.dimensions();
+        // Strict deduplication check
+        let (fw, fh) = deskewed.dimensions();
         let is_duplicate = results.iter().any(|existing: &DynamicImage| {
             let (ew, eh) = existing.dimensions();
             let size_diff = ((fw * fh) as i32 - (ew * eh) as i32).abs();
@@ -410,7 +421,7 @@ fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<
         });
 
         if !is_duplicate {
-            results.push(DynamicImage::ImageRgb8(rectified));
+            results.push(deskewed);
         }
     }
 
@@ -421,126 +432,75 @@ fn isolate_and_rectify_exact(img: &DynamicImage, tx: &crossbeam_channel::Sender<
     results
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Pt {
-    x: f32,
-    y: f32,
-}
+/// Rotates image around center with full coverage (no clipping or truncation)
+fn rotate_full_coverage(img: &DynamicImage, angle_deg: f32) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos().abs();
+    let sin_a = rad.sin().abs();
 
-fn convex_hull(points: &[imageproc::point::Point<u32>]) -> Vec<Pt> {
-    let mut pts: Vec<Pt> = points.iter().map(|p| Pt { x: p.x as f32, y: p.y as f32 }).collect();
-    pts.sort_by(|a, b| {
-        if (a.x - b.x).abs() > 0.1 {
-            a.x.partial_cmp(&b.x).unwrap()
-        } else {
-            a.y.partial_cmp(&b.y).unwrap()
-        }
-    });
-    pts.dedup_by(|a, b| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5);
+    // Canvas size big enough to hold the entire rotated photo without clipping any edge
+    let new_w = ((w as f32 * cos_a) + (h as f32 * sin_a)) as u32;
+    let new_h = ((w as f32 * sin_a) + (h as f32 * cos_a)) as u32;
 
-    if pts.len() <= 3 {
-        return pts;
-    }
+    let mut out = image::RgbImage::new(new_w, new_h);
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let ncx = new_w as f32 / 2.0;
+    let ncy = new_h as f32 / 2.0;
 
-    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let rgb_src = img.to_rgb8();
+    let bg_color = image::Rgb([255, 255, 255]);
 
-    let mut lower = Vec::new();
-    for p in &pts {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], *lower.last().unwrap(), *p) <= 0.0 {
-            lower.pop();
-        }
-        lower.push(*p);
-    }
+    for y in 0..new_h {
+        for x in 0..new_w {
+            let dx = x as f32 - ncx;
+            let dy = y as f32 - ncy;
 
-    let mut upper = Vec::new();
-    for p in pts.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], *upper.last().unwrap(), *p) <= 0.0 {
-            upper.pop();
-        }
-        upper.push(*p);
-    }
+            let src_x = (rad.cos() * dx + rad.sin() * dy + cx).round() as i32;
+            let src_y = (-rad.sin() * dx + rad.cos() * dy + cy).round() as i32;
 
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
-}
-
-fn min_area_bounding_box(hull: &[Pt]) -> ((f32, f32), (f32, f32), (f32, f32), (f32, f32), u32, u32) {
-    let len = hull.len();
-    if len < 3 {
-        return ((hull[0].x, hull[0].y), (hull[0].x, hull[0].y), (hull[0].x, hull[0].y), (hull[0].x, hull[0].y), 100, 100);
-    }
-
-    let mut min_area = f32::MAX;
-    let mut best_box = (
-        (hull[0].x, hull[0].y),
-        (hull[0].x, hull[0].y),
-        (hull[0].x, hull[0].y),
-        (hull[0].x, hull[0].y),
-        100u32,
-        100u32,
-    );
-
-    for i in 0..len {
-        let p1 = hull[i];
-        let p2 = hull[(i + 1) % len];
-
-        let edge_dx = p2.x - p1.x;
-        let edge_dy = p2.y - p1.y;
-        let edge_len = (edge_dx * edge_dx + edge_dy * edge_dy).sqrt();
-        if edge_len < 1e-5 {
-            continue;
-        }
-
-        let ux = edge_dx / edge_len;
-        let uy = edge_dy / edge_len;
-        let vx = -uy;
-        let vy = ux;
-
-        let mut min_u = f32::MAX;
-        let mut max_u = f32::MIN;
-        let mut min_v = f32::MAX;
-        let mut max_v = f32::MIN;
-
-        for pt in hull {
-            let dx = pt.x - p1.x;
-            let dy = pt.y - p1.y;
-            let u = dx * ux + dy * uy;
-            let v = dx * vx + dy * vy;
-            if u < min_u { min_u = u; }
-            if u > max_u { max_u = u; }
-            if v < min_v { min_v = v; }
-            if v > max_v { max_v = v; }
-        }
-
-        let area = (max_u - min_u) * (max_v - min_v);
-        if area < min_area {
-            min_area = area;
-            let tw = (max_u - min_u) as u32;
-            let th = (max_v - min_v) as u32;
-
-            let tl_x = p1.x + min_u * ux + min_v * vx;
-            let tl_y = p1.y + min_u * uy + min_v * vy;
-            let tr_x = p1.x + max_u * ux + min_v * vx;
-            let tr_y = p1.y + max_u * uy + min_v * vy;
-            let br_x = p1.x + max_u * ux + max_v * vx;
-            let br_y = p1.y + max_u * uy + max_v * vy;
-            let bl_x = p1.x + min_u * ux + max_v * vx;
-            let bl_y = p1.y + min_u * uy + max_v * vy;
-
-            best_box = (
-                (tl_x, tl_y),
-                (tr_x, tr_y),
-                (br_x, br_y),
-                (bl_x, bl_y),
-                std::cmp::max(tw, 50),
-                std::cmp::max(th, 50),
-            );
+            if src_x >= 0 && src_x < w as i32 && src_y >= 0 && src_y < h as i32 {
+                let p = rgb_src.get_pixel(src_x as u32, src_y as u32);
+                out.put_pixel(x, y, *p);
+            } else {
+                out.put_pixel(x, y, bg_color);
+            }
         }
     }
 
-    best_box
+    // Now crop tightly to the non-white content bounds (ensuring 100% full coverage of the photo without outer background padding)
+    let mut min_x = new_w;
+    let mut max_x = 0;
+    let mut min_y = new_h;
+    let mut max_y = 0;
+
+    for y in 0..new_h {
+        for x in 0..new_w {
+            let p = out.get_pixel(x, y);
+            if p[0] < 250 || p[1] < 250 || p[2] < 250 {
+                if x < min_x { min_x = x; }
+                if x > max_x { max_x = x; }
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
+            }
+        }
+    }
+
+    if min_x < max_x && min_y < max_y {
+        let pad = 2u32;
+        let p_min_x = min_x.saturating_sub(pad);
+        let p_min_y = min_y.saturating_sub(pad);
+        let p_max_x = std::cmp::min(max_x + pad + 1, new_w);
+        let p_max_y = std::cmp::min(max_y + pad + 1, new_h);
+        let crop_w = p_max_x - p_min_x;
+        let crop_h = p_max_y - p_min_y;
+
+        let dyn_full = DynamicImage::ImageRgb8(out);
+        return dyn_full.crop_imm(p_min_x, p_min_y, crop_w, crop_h);
+    }
+
+    DynamicImage::ImageRgb8(out)
 }
 
 impl eframe::App for ScanApp {
