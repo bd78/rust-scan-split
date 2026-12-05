@@ -1,0 +1,65 @@
+name: Build and release
+
+# Every run builds Windows and Linux binaries as workflow artifacts.
+# Pushing a tag such as v0.2.0 also publishes a GitHub release with those binaries.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+            binary: scan-split
+          - os: windows-latest
+            name: windows-x86_64
+            binary: scan-split.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # GUI and file-dialog libraries, as listed in the eframe and rfd documentation.
+      - name: Install Linux GUI libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+
+      - run: cargo test --release
+      - run: cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan-split-${{ matrix.name }}
+          path: target/release/${{ matrix.binary }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tag is the release number, so Cargo.toml must already say the same thing.
+      - name: Check tag matches Cargo.toml version
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish release
+        run: |
+          mkdir out
+          cp dist/scan-split-linux-x86_64/scan-split "out/scan-split-${GITHUB_REF_NAME}-linux-x86_64"
+          cp dist/scan-split-windows-x86_64/scan-split.exe "out/scan-split-${GITHUB_REF_NAME}-windows-x86_64.exe"
+          gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes
