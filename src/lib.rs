@@ -1,7 +1,8 @@
 //! Split a flatbed scan containing several tilted photos into upright, cropped photos.
 //!
 //! Pipeline: downscaled luma -> background-difference mask -> morphological open ->
-//! top-level outer contours -> min-area rectangle (rotating calipers) -> projective warp of
+//! top-level outer contours -> min-area rectangle (rough) -> each side re-measured to subpixel
+//! precision on the full-resolution luma and fitted with a robust f64 line -> projective warp of
 //! the full-resolution scan with bilinear sampling.
 
 use image::{DynamicImage, GrayImage, ImageBuffer, Luma, Pixel, Rgb, imageops};
@@ -25,8 +26,8 @@ pub struct SplitParams {
     pub bg_delta: u8,
     /// Regions whose rectangle covers less than this percentage of the scan are dust/noise.
     pub min_area_pct: f32,
-    /// Detection pixels trimmed off each edge so no background fringe survives (corners are known
-    /// to about one detection pixel, plus the blur of the paper edge). 4 = ~0.6 mm at 600 dpi.
+    /// Detection pixels trimmed off each edge so the soft, light rim of the paper edge does not
+    /// survive (the edges themselves are fitted to subpixel precision). 4 = ~0.6 mm at 600 dpi.
     pub edge_trim: f32,
     /// Radius of the morphological open that removes dust and cuts thin bridges between prints.
     pub dust_radius: u8,
@@ -57,9 +58,21 @@ pub fn split_photos(scan: &DynamicImage, params: &SplitParams) -> Vec<Photo> {
     if dw < 16 || dh < 16 {
         return Vec::new();
     }
-    let luma = imageops::resize(&scan.to_luma8(), dw, dh, imageops::FilterType::Triangle);
-    let mask = foreground_mask(&luma, params.bg_delta, params.dust_radius.min(20));
+    let full = scan.to_luma8();
+    let luma = imageops::resize(&full, dw, dh, imageops::FilterType::Triangle);
+    // Background level = median of the outer frame, which is almost always bare scanner lid.
+    let mut frame: Vec<u8> = luma
+        .enumerate_pixels()
+        .filter(|(x, y, _)| *x < 4 || *y < 4 || *x >= dw - 4 || *y >= dh - 4)
+        .map(|(_, _, p)| p[0])
+        .collect();
+    frame.sort_unstable();
+    let (bg, delta) = (frame[frame.len() / 2] as f64, params.bg_delta as f64);
+    // > 0 means "photo": darker than a light lid or lighter than a dark lid by more than bg_delta.
+    let photo_score = move |v: f64| if bg >= 128.0 { bg - delta - v } else { v - bg - delta };
+    let mask = foreground_mask(&luma, photo_score, params.dust_radius.min(20));
     let min_area = params.min_area_pct / 100.0 * (luma.width() * luma.height()) as f32;
+    let scale = scale as f64;
 
     let mut found: Vec<([(f32, f32); 4], f32, f32)> = find_contours::<i32>(&mask)
         .into_iter()
@@ -72,12 +85,15 @@ pub fn split_photos(scan: &DynamicImage, params: &SplitParams) -> Vec<Photo> {
                 return None;
             }
             let fill = (contour_area(&c.points).abs() as f32 / (top * side)).min(1.0);
-            let angle = (corners[1].1 - corners[0].1).atan2(corners[1].0 - corners[0].0).to_degrees();
-            // Contour points are pixel centres of the detection image; map them to full-res coordinates.
-            Some((corners.map(|(x, y)| ((x + 0.5) * scale, (y + 0.5) * scale)), angle, fill))
+            // A detection pixel's centre is at (x + 0.5) * scale - 0.5 in full-res pixel-centre coordinates.
+            let rough = corners.map(|(x, y)| ((x as f64 + 0.5) * scale - 0.5, (y as f64 + 0.5) * scale - 0.5));
+            let c = refine_corners(&full, rough, photo_score, 3.0 * scale).unwrap_or(rough);
+            let angle = (c[1].1 - c[0].1).atan2(c[1].0 - c[0].0).to_degrees() as f32;
+            Some((c.map(|(x, y)| (x as f32, y as f32)), angle, fill))
         })
         .collect();
     sort_reading_order(&mut found);
+    drop(full); // can be a third of the scan's size; not needed for the warp
 
     // shortcut: layouts other than 8/16-bit RGB (gray, alpha, 16-bit gray) are flattened to 8-bit RGB; add arms if such scans appear.
     let converted;
@@ -91,28 +107,17 @@ pub fn split_photos(scan: &DynamicImage, params: &SplitParams) -> Vec<Photo> {
     found
         .into_iter()
         .filter_map(|(corners, angle_deg, fill_ratio)| {
-            let image = rectify(src, corners, params.edge_trim.max(0.0) * scale)?;
+            let image = rectify(src, corners, params.edge_trim.max(0.0) * scale as f32)?;
             Some(Photo { image, angle_deg, fill_ratio })
         })
         .collect()
 }
 
 /// Binary mask of "not scanner background", cleaned with morphology.
-fn foreground_mask(luma: &GrayImage, bg_delta: u8, dust_radius: u8) -> GrayImage {
+fn foreground_mask(luma: &GrayImage, photo_score: impl Fn(f64) -> f64, dust_radius: u8) -> GrayImage {
     let (w, h) = luma.dimensions();
-    // Background level = median of the outer frame, which is almost always bare scanner lid.
-    let mut frame: Vec<u8> = luma
-        .enumerate_pixels()
-        .filter(|(x, y, _)| *x < 4 || *y < 4 || *x >= w - 4 || *y >= h - 4)
-        .map(|(_, _, p)| p[0])
-        .collect();
-    frame.sort_unstable();
-    let bg = frame[frame.len() / 2];
-
     let mask = GrayImage::from_fn(w, h, |x, y| {
-        let v = luma.get_pixel(x, y)[0];
-        // Dark photos on a light lid and light photos on a dark lid both work.
-        let fg = if bg >= 128 { v < bg.saturating_sub(bg_delta) } else { v > bg.saturating_add(bg_delta) };
+        let fg = photo_score(luma.get_pixel(x, y)[0] as f64) > 0.0;
         let at_frame = x < 2 || y < 2 || x >= w - 2 || y >= h - 2; // scan-bed edge shadows
         Luma([if fg && !at_frame { 255 } else { 0 }])
     });
@@ -138,6 +143,145 @@ fn upright_corners(rect: [Point<i32>; 4]) -> [(f32, f32); 4] {
         top = alt;
     }
     [p[top], p[(top + 1) % 4], p[(top + 2) % 4], p[(top + 3) % 4]]
+}
+
+type Line = ((f64, f64), (f64, f64)); // point on the line, unit direction
+
+/// Refines the rough corners (TL, TR, BR, BL, full-res px) to subpixel precision: each side is
+/// re-measured on the full-resolution luma, fitted with a straight line, and adjacent lines are
+/// intersected. None (keep the rough corners) if no side could be measured or a fit went astray.
+fn refine_corners(luma: &GrayImage, c: [(f64, f64); 4], photo_score: impl Fn(f64) -> f64, reach: f64) -> Option<[(f64, f64); 4]> {
+    let centre = (c.iter().map(|p| p.0).sum::<f64>() / 4.0, c.iter().map(|p| p.1).sum::<f64>() / 4.0);
+    let side = |i: usize| (c[i], c[(i + 1) % 4]);
+    let longest = (0..4).map(|i| dist64(side(i).0, side(i).1)).fold(0.0, f64::max);
+    // Rough angle error of a few tenths of a degree moves the ends of a long side by ~1% of its length.
+    let r = reach + 0.01 * longest;
+    let fits = [0, 1, 2, 3].map(|i| {
+        let (a, b) = side(i);
+        let len = dist64(a, b);
+        let d = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+        // Outward normal: perpendicular to the side, pointing away from the centre.
+        let n = if d.1 * (a.0 - centre.0) - d.0 * (a.1 - centre.1) > 0.0 { (d.1, -d.0) } else { (-d.1, d.0) };
+        let samples = (len / 8.0).clamp(20.0, 1000.0) as usize;
+        // Middle 80% only: the corners of a print are often rounded or dog-eared.
+        let pts: Vec<(f64, f64)> = (0..samples)
+            .filter_map(|k| {
+                let t = 0.1 + 0.8 * k as f64 / (samples - 1) as f64;
+                edge_crossing(luma, (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), n, r, &photo_score)
+            })
+            .collect();
+        fit_line(&pts)
+    });
+    // A side that cannot be measured (cut by the scan edge, touching another print) keeps its rough
+    // position but takes the direction of the opposite side when that one was measured: prints are rectangles.
+    let lines = [0, 1, 2, 3].map(|i| {
+        let (a, b) = side(i);
+        fits[i]
+            .or(fits[(i + 2) % 4].map(|(_, e)| (a, e)))
+            .unwrap_or((a, ((b.0 - a.0) / dist64(a, b), (b.1 - a.1) / dist64(a, b))))
+    });
+    if fits.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = c;
+    for (i, corner) in out.iter_mut().enumerate() {
+        let p = intersect(lines[(i + 3) % 4], lines[i])?;
+        if dist64(p, c[i]) > 2.0 * r {
+            return None; // a fit went astray; the rough rectangle is the safer choice
+        }
+        *corner = p;
+    }
+    Some(out)
+}
+
+/// Walks the profile from `p + r*n` (outside the photo) to `p - r*n` (inside) in half-pixel steps
+/// and returns the subpixel point where it first enters the photo. None if it starts on something
+/// else (a neighbouring print, the scan edge) or never enters within reach (light photo content).
+fn edge_crossing(luma: &GrayImage, p: (f64, f64), n: (f64, f64), r: f64, photo_score: impl Fn(f64) -> f64) -> Option<(f64, f64)> {
+    const STEP: f64 = 0.5;
+    let score = |s: f64| photo_score(bilinear(luma, p.0 + n.0 * s, p.1 + n.1 * s));
+    let mut prev = score(r);
+    if prev > 0.0 {
+        return None;
+    }
+    let mut s = r - STEP;
+    while s > -r {
+        let cur = score(s);
+        // Two photo samples in a row, so a single noisy pixel in the lid is not taken for the edge.
+        if cur > 0.0 && score(s - STEP) > 0.0 {
+            // Linear interpolation of the threshold crossing (prev > 0 only after an isolated noisy sample).
+            let at = s + STEP * cur / (cur - prev.min(0.0));
+            return Some((p.0 + n.0 * at, p.1 + n.1 * at));
+        }
+        prev = cur;
+        s -= STEP;
+    }
+    None
+}
+
+/// Robust straight-line fit: least median of squares over pairs of candidate points (tolerates up
+/// to half outliers such as light photo content at the edge or dust), then total least squares on
+/// the inliers for full precision.
+fn fit_line(pts: &[(f64, f64)]) -> Option<Line> {
+    if pts.len() < 8 {
+        return None;
+    }
+    let resid = |(p, d): Line, q: (f64, f64)| ((q.0 - p.0) * d.1 - (q.1 - p.1) * d.0).abs();
+    let cand: Vec<(f64, f64)> = pts.iter().copied().step_by((pts.len() / 40).max(1)).collect();
+    let mut res = vec![0.0; pts.len()];
+    let mut best: Option<(f64, Line)> = None;
+    for (i, &a) in cand.iter().enumerate() {
+        for &b in &cand[i + 1..] {
+            let len = dist64(a, b);
+            if len < 1.0 {
+                continue;
+            }
+            let line = (a, ((b.0 - a.0) / len, (b.1 - a.1) / len));
+            res.iter_mut().zip(pts).for_each(|(r, &q)| *r = resid(line, q));
+            let med = *res.select_nth_unstable_by(pts.len() / 2, f64::total_cmp).1;
+            if best.is_none_or(|(m, _)| med < m) {
+                best = Some((med, line));
+            }
+        }
+    }
+    let (med, line) = best?;
+    // 1.4826 * median = sigma for Gaussian residuals; keep everything within 2.5 sigma (at least 1 px).
+    let inliers: Vec<(f64, f64)> = pts.iter().copied().filter(|&q| resid(line, q) <= (3.7 * med).max(1.0)).collect();
+    if inliers.len() < 8 {
+        return None;
+    }
+    let k = inliers.len() as f64;
+    let (mx, my) = (inliers.iter().map(|p| p.0).sum::<f64>() / k, inliers.iter().map(|p| p.1).sum::<f64>() / k);
+    let (sxx, syy, sxy) = inliers.iter().fold((0.0, 0.0, 0.0), |(xx, yy, xy), p| {
+        let (dx, dy) = (p.0 - mx, p.1 - my);
+        (xx + dx * dx, yy + dy * dy, xy + dx * dy)
+    });
+    let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy); // principal axis of the inlier cloud
+    let (sin, cos) = theta.sin_cos();
+    Some(((mx, my), (cos, sin)))
+}
+
+/// Luma at a fractional position, pixel centres at integer coordinates (as in imageproc's warp).
+fn bilinear(img: &GrayImage, x: f64, y: f64) -> f64 {
+    let (w, h) = ((img.width() - 1) as f64, (img.height() - 1) as f64);
+    let (x, y) = (x.clamp(0.0, w), y.clamp(0.0, h));
+    let (x0, y0) = (x.floor(), y.floor());
+    let (x1, y1, fx, fy) = ((x0 + 1.0).min(w), (y0 + 1.0).min(h), x - x0, y - y0);
+    let px = |x: f64, y: f64| img.get_pixel(x as u32, y as u32)[0] as f64;
+    (px(x0, y0) * (1.0 - fx) + px(x1, y0) * fx) * (1.0 - fy) + (px(x0, y1) * (1.0 - fx) + px(x1, y1) * fx) * fy
+}
+
+fn intersect((p, d): Line, (q, e): Line) -> Option<(f64, f64)> {
+    let den = d.0 * e.1 - d.1 * e.0;
+    if den.abs() < 1e-6 {
+        return None;
+    }
+    let t = ((q.0 - p.0) * e.1 - (q.1 - p.1) * e.0) / den;
+    Some((p.0 + t * d.0, p.1 + t * d.1))
+}
+
+fn dist64(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
 }
 
 /// Perspective-warps the quadrilateral `c` (TL, TR, BR, BL) of the full-res scan into an upright rectangle.
@@ -220,13 +364,45 @@ mod tests {
             let (w, h) = (p.image.width() as f32, p.image.height() as f32);
             assert!((w - (600.0 - 2.0 * SplitParams::default().edge_trim)).abs() <= 8.0, "width {w}");
             assert!((h - (400.0 - 2.0 * SplitParams::default().edge_trim)).abs() <= 8.0, "height {h}");
-            assert!((p.angle_deg - want_angle).abs() < 1.0, "angle {}", p.angle_deg);
+            assert!((p.angle_deg - want_angle).abs() < 0.2, "angle {}", p.angle_deg);
             assert!(p.fill_ratio > 0.95);
             // No scanner-white fringe left on any edge.
             let rgb = p.image.to_rgb8();
             assert!(rgb.pixels().all(|px| px[0] < 200), "background leaked into crop");
         }
         assert!(photos[0].image.to_rgb8().get_pixel(10, 10)[0] == 120, "reading order: top photo first");
+    }
+
+    #[test]
+    fn edges_are_fitted_to_subpixel_precision() {
+        // Coarse detection (scale 4) so the rough rectangle alone is off by a fraction of a degree.
+        let (cx, cy, deg) = (1500.0, 1600.0, 13.7_f32);
+        let mut scan = image::RgbImage::from_pixel(3000, 3200, Rgb([252, 252, 252]));
+        draw_rotated(&mut scan, cx, cy, 2400.0, 1600.0, deg, [120, 90, 60]);
+        // A near-white strip (like sky) along a third of the top edge must not tilt the fit.
+        let (s, c) = deg.to_radians().sin_cos();
+        let (lx, ly) = (-300.0, -800.0 + 10.0);
+        draw_rotated(&mut scan, cx + lx * c - ly * s, cy + lx * s + ly * c, 600.0, 20.0, deg, [250, 250, 230]);
+
+        let params = SplitParams { detect_max_side: 800, edge_trim: 0.5, ..Default::default() };
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan), &params);
+        assert_eq!(photos.len(), 1);
+        // 0.02 deg is under 3 px of drift over an 8000 px edge.
+        assert!((photos[0].angle_deg - deg).abs() < 0.02, "angle {}", photos[0].angle_deg);
+        let rgb = photos[0].image.to_rgb8();
+        assert!(rgb.pixels().all(|px| px[2] <= 240), "background leaked into crop");
+    }
+
+    #[test]
+    fn photo_against_the_scan_edge_keeps_precise_other_sides() {
+        // Pushed into the corner of the glass: two sides cannot be measured, the other two still can.
+        let deg = 0.4_f32;
+        let mut scan = image::RgbImage::from_pixel(3000, 3200, Rgb([252, 252, 252]));
+        draw_rotated(&mut scan, 1190.0, 790.0, 2400.0, 1600.0, deg, [120, 90, 60]);
+        let params = SplitParams { detect_max_side: 800, ..Default::default() };
+        let photos = split_photos(&DynamicImage::ImageRgb8(scan), &params);
+        assert_eq!(photos.len(), 1);
+        assert!((photos[0].angle_deg - deg).abs() < 0.02, "angle {}", photos[0].angle_deg);
     }
 
     #[test]
