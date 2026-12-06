@@ -39,6 +39,9 @@ impl Default for SplitParams {
     }
 }
 
+/// Four corners in full-resolution pixels: top-left, top-right, bottom-right, bottom-left.
+type Corners = [(f32, f32); 4];
+
 pub struct Photo {
     pub image: DynamicImage,
     /// Tilt that was removed, in degrees (positive = photo was rotated clockwise on the bed).
@@ -74,7 +77,7 @@ pub fn split_photos(scan: &DynamicImage, params: &SplitParams) -> Vec<Photo> {
     let min_area = params.min_area_pct / 100.0 * (luma.width() * luma.height()) as f32;
     let scale = scale as f64;
 
-    let mut found: Vec<([(f32, f32); 4], f32, f32)> = find_contours::<i32>(&mask)
+    let mut found: Vec<(Corners, f32, f32)> = find_contours::<i32>(&mask)
         .into_iter()
         // Only top-level outer borders: holes and blobs nested inside a photo are not photos.
         .filter(|c| c.parent.is_none() && c.border_type == BorderType::Outer && c.points.len() >= 4)
@@ -319,7 +322,7 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
 
 /// Rows top to bottom, photos left to right within a row. A photo joins the current row when its
 /// centre is less than half the row's first photo height below that photo's centre.
-fn sort_reading_order<T>(found: &mut [([(f32, f32); 4], T, T)]) {
+fn sort_reading_order<T>(found: &mut [(Corners, T, T)]) {
     let centre = |c: &[(f32, f32); 4]| (c.iter().map(|p| p.0).sum::<f32>() / 4.0, c.iter().map(|p| p.1).sum::<f32>() / 4.0);
     found.sort_by(|a, b| centre(&a.0).1.total_cmp(&centre(&b.0).1));
     let mut row = 0;

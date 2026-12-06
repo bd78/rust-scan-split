@@ -1,3 +1,6 @@
+// Release builds on Windows start without a console window; debug builds keep it for output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,11 +82,9 @@ fn load_config(path: &Path) -> (AppConfig, Option<String>) {
     (AppConfig::default(), Some(format!("Settings file is invalid ({error}). Defaults loaded; {kept}")))
 }
 
-fn save_config(config: &AppConfig) {
-    let path = config_path();
-    if let Ok(data) = serde_json::to_string_pretty(config) {
-        let _ = std::fs::write(path, data);
-    }
+fn save_config(config: &AppConfig) -> std::io::Result<()> {
+    let data = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
+    std::fs::write(config_path(), data)
 }
 
 fn main() -> eframe::Result<()> {
@@ -196,8 +197,14 @@ impl ScanApp {
         self.logs.push(msg);
     }
 
+    fn save_settings(&mut self) {
+        if let Err(e) = save_config(&self.config) {
+            self.push_log(LogMessage::Error(format!("Could not save settings (changes will be lost on restart): {e}")));
+        }
+    }
+
     fn start_monitoring(&mut self) {
-        save_config(&self.config);
+        self.save_settings();
 
         if self.config.source_dir.trim().is_empty() || self.config.dest_dir.trim().is_empty() {
             self.status_text = "Error: Source and Destination directories must be set.".to_string();
@@ -272,14 +279,7 @@ fn watch_folder(src: &Path, config: &AppConfig, is_running: &AtomicBool, tx: &Se
     while is_running.load(Ordering::SeqCst) {
         match watcher_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(event)) => {
-                use notify::event::{EventKind, ModifyKind, RenameMode};
-                // Scanner software may write a temp file and rename it when done.
-                let is_new_file = matches!(
-                    event.kind,
-                    EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
-                );
-                // A rename event lists [from, to]; the final name is the last path.
-                if let Some(path) = event.paths.last().filter(|_| is_new_file) {
+                if let Some(path) = new_scan_path(&event) {
                     handle_scan(path, config, is_running, tx);
                 }
             }
@@ -293,6 +293,18 @@ fn watch_folder(src: &Path, config: &AppConfig, is_running: &AtomicBool, tx: &Se
     let _ = tx.send(LogMessage::Info("Monitoring stopped.".to_string()));
 }
 
+/// The scan a file event is about, if the event is a new file: created, or renamed into the folder.
+/// Scanner software may write a temp file and rename it when done.
+fn new_scan_path(event: &notify::Event) -> Option<&Path> {
+    use notify::event::{EventKind, ModifyKind, RenameMode};
+    let is_new_file = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+    );
+    // A rename event lists [from, to]; the final name is the last path.
+    event.paths.last().map(|p| p.as_path()).filter(|_| is_new_file)
+}
+
 fn handle_scan(path: &Path, config: &AppConfig, is_running: &AtomicBool, tx: &Sender<LogMessage>) {
     if !is_valid_image(path) {
         return;
@@ -300,7 +312,10 @@ fn handle_scan(path: &Path, config: &AppConfig, is_running: &AtomicBool, tx: &Se
     // A scan already done needs no wait; anything else may still be being written.
     let done = scan_key(path).is_some_and(|key| already_split(Path::new(&config.dest_dir), &key));
     if done || wait_until_written(path, Duration::from_millis(500), is_running) {
-        process_scan_file(path, config, tx);
+        // A bug in one scan must not end the watcher. The panic text still goes to the console.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_scan_file(path, config, tx))).is_err() {
+            let _ = tx.send(LogMessage::Error(format!("Unexpected error while processing {}: skipped, watching continues", path.display())));
+        }
     }
 }
 
@@ -362,7 +377,7 @@ fn is_valid_image(path: &Path) -> bool {
 }
 
 fn process_scan_file(path: &Path, config: &AppConfig, tx: &Sender<LogMessage>) {
-    let (dest_dir, format, pattern) = (Path::new(&config.dest_dir), &config.format, &config.filename_pattern);
+    let dest_dir = Path::new(&config.dest_dir);
     let filename = match path.file_name().and_then(|n| n.to_str()) {
         Some(name) => name,
         None => return,
@@ -379,25 +394,37 @@ fn process_scan_file(path: &Path, config: &AppConfig, tx: &Sender<LogMessage>) {
     }
     let _ = tx.send(LogMessage::Info(format!("Processing scan: {}", filename)));
 
-    let img = match read_scan(path) {
+    let (img, icc) = match read_scan_retrying(path, Duration::from_secs(3)) {
         Ok(v) => v,
         Err(e) => {
             let _ = tx.send(LogMessage::Error(format!("Failed to read image {}: {}", filename, e)));
             return;
         }
     };
-    // Keep the scan's ICC profile so archival colour is preserved in every output.
     // Outputs are RGB, so a gray or CMYK profile would be invalid on them.
-    let icc = read_icc(path).filter(|p| is_rgb_profile(p));
+    let icc = icc.filter(|p| is_rgb_profile(p));
 
-    let sub_photos = scan_split::split_photos(&img, &config.split);
+    // Only a fully saved scan is marked, so a failed one is retried on the next Start.
+    if !split_and_save(&img, icc.as_ref(), path, config, tx) {
+        return;
+    }
+    if let Err(e) = mark_split(dest_dir, &key) {
+        let _ = tx.send(LogMessage::Error(format!("Could not record {} as done: {}", filename, e)));
+    }
+}
+
+/// Splits a decoded scan and saves every photo. True only when there were photos and all were saved.
+fn split_and_save(img: &DynamicImage, icc: Option<&Vec<u8>>, path: &Path, config: &AppConfig, tx: &Sender<LogMessage>) -> bool {
+    let (dest_dir, format, pattern) = (Path::new(&config.dest_dir), &config.format, &config.filename_pattern);
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    let sub_photos = scan_split::split_photos(img, &config.split);
 
     let base_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scan");
     let timestamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
 
     if sub_photos.is_empty() {
         let _ = tx.send(LogMessage::Error(format!("No photos detected in {} - check it manually", filename)));
-        return;
+        return false;
     }
     let _ = tx.send(LogMessage::Info(format!("Detected {} photo(s)", sub_photos.len())));
 
@@ -418,7 +445,7 @@ fn process_scan_file(path: &Path, config: &AppConfig, tx: &Sender<LogMessage>) {
 
         let out_path = free_path(dest_dir, &custom_name, ext);
 
-        if let Err(e) = save_photo(&photo.image, &out_path, format, config.jpeg_quality, icc.as_ref()) {
+        if let Err(e) = save_photo(&photo.image, &out_path, format, config.jpeg_quality, icc) {
             let _ = tx.send(LogMessage::Error(format!("Failed to save part {}: {}", part_num, e)));
             all_saved = false;
             continue;
@@ -431,34 +458,43 @@ fn process_scan_file(path: &Path, config: &AppConfig, tx: &Sender<LogMessage>) {
             let _ = tx.send(LogMessage::Error(format!("Part {part_num} {reason}: photos may touch or overlap - review it manually")));
         }
     }
-    // Only a fully saved scan is marked, so a failed one is retried on the next Start.
-    if all_saved {
-        if let Err(e) = mark_split(dest_dir, &key) {
-            let _ = tx.send(LogMessage::Error(format!("Could not record {} as done: {}", filename, e)));
-        }
-    }
+    all_saved
 }
 
 /// The image library stops at 512 MB by default; a 16-bit A4 scan at 1200 dpi needs ~860 MB.
 const MAX_DECODE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-fn read_scan(path: &Path) -> image::ImageResult<DynamicImage> {
+/// Decodes the scan and its ICC profile in one open of the file.
+fn read_scan(path: &Path) -> image::ImageResult<(DynamicImage, Option<Vec<u8>>)> {
     let mut reader = ImageReader::open(path)?.with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
+    if reader.format() == Some(image::ImageFormat::Tiff) {
+        // image 0.25 loses the TIFF ICC tag once ImageReader applies its limits, so read it first.
+        let mut decoder = TiffDecoder::new(reader.into_inner())?;
+        let icc = decoder.icc_profile().ok().flatten();
+        decoder.set_limits(limits)?;
+        return Ok((DynamicImage::from_decoder(decoder)?, icc));
+    }
     reader.limits(limits);
-    reader.decode()
+    let mut decoder = reader.into_decoder()?;
+    let icc = decoder.icc_profile().ok().flatten();
+    Ok((DynamicImage::from_decoder(decoder)?, icc))
 }
 
-fn read_icc(path: &Path) -> Option<Vec<u8>> {
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    if reader.format() == Some(image::ImageFormat::Tiff) {
-        // image 0.25's TIFF decoder loses the ICC tag once ImageReader applies its limits; a bare
-        // TiffDecoder only parses the header here, the pixels are decoded (with limits) elsewhere.
-        let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-        return TiffDecoder::new(file).ok()?.icc_profile().ok().flatten();
+/// A network folder can pause mid-write for longer than wait_until_written allows, so a failed
+/// read is tried again after a wait before the scan is given up on.
+fn read_scan_retrying(path: &Path, wait: Duration) -> image::ImageResult<(DynamicImage, Option<Vec<u8>>)> {
+    let mut retries_left = 2;
+    loop {
+        match read_scan(path) {
+            Err(_) if retries_left > 0 => {
+                retries_left -= 1;
+                std::thread::sleep(wait);
+            }
+            result => return result,
+        }
     }
-    reader.into_decoder().ok()?.icc_profile().ok().flatten()
 }
 
 /// Bytes 16..20 of an ICC header name the colour space the profile describes.
@@ -521,11 +557,9 @@ fn folder_row(ui: &mut egui::Ui, label: &str, dir: &mut String) -> bool {
     ui.horizontal(|ui| {
         ui.label(label);
         changed |= ui.add_sized([ui.available_width() - 70.0, 24.0], egui::TextEdit::singleline(dir)).changed();
-        if ui.button("Browse…").clicked() {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                *dir = path.to_string_lossy().to_string();
-                changed = true;
-            }
+        if ui.button("Browse…").clicked() && let Some(path) = rfd::FileDialog::new().pick_folder() {
+            *dir = path.to_string_lossy().to_string();
+            changed = true;
         }
     });
     changed
@@ -559,7 +593,7 @@ impl ScanApp {
         });
         ui.label(egui::RichText::new("Placeholders: {name}, {index}, {timestamp}").small());
         if changed {
-            save_config(&self.config);
+            self.save_settings();
         }
     }
 
@@ -570,7 +604,9 @@ impl ScanApp {
             let p = &mut self.config.split;
             let mut row = |ui: &mut egui::Ui, label: &str, hint: &str, value: egui::DragValue| {
                 ui.label(label).on_hover_text(hint);
-                changed |= ui.add(value).on_hover_text(hint).changed();
+                let response = ui.add(value).on_hover_text(hint);
+                // Save once when a drag ends, not on every frame of it; typed values save at once.
+                changed |= (response.changed() && !response.dragged()) || response.drag_stopped();
                 ui.end_row();
             };
             row(ui, "Detection resolution (px)",
@@ -616,7 +652,7 @@ impl ScanApp {
         });
         ui.label(egui::RichText::new("Hover a name for tuning tips. Changes apply at the next Start.").small());
         if changed {
-            save_config(&self.config);
+            self.save_settings();
         }
     }
 }
@@ -867,10 +903,41 @@ mod tests {
             assert!(save_photo(&img, &path, &format, 95, None).is_err(), "{ext}: existing file replaced");
 
             // Round-trips through the app's own reader, so the input side is covered too.
-            assert_eq!(read_icc(&path), Some(icc.clone()), "{ext} lost the ICC profile");
-            let back = ImageReader::open(&path).unwrap().with_guessed_format().unwrap().decode().unwrap();
+            let (back, back_icc) = read_scan(&path).unwrap();
+            assert_eq!(back_icc, Some(icc.clone()), "{ext} lost the ICC profile");
             assert_eq!((back.width(), back.height()), (8, 6), "{ext} size");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_new_files_are_taken_as_scans() {
+        use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
+        let event = |kind: EventKind, paths: &[&str]| paths.iter().fold(notify::Event::new(kind), |e, p| e.add_path(PathBuf::from(p)));
+        assert_eq!(new_scan_path(&event(EventKind::Create(CreateKind::File), &["a.tif"])), Some(Path::new("a.tif")));
+        assert_eq!(new_scan_path(&event(EventKind::Modify(ModifyKind::Name(RenameMode::Both)), &["tmp.part", "a.tif"])), Some(Path::new("a.tif")));
+        assert_eq!(new_scan_path(&event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), &["a.tif"])), Some(Path::new("a.tif")));
+        assert!(new_scan_path(&event(EventKind::Modify(ModifyKind::Name(RenameMode::From)), &["tmp.part"])).is_none(), "old name");
+        assert!(new_scan_path(&event(EventKind::Modify(ModifyKind::Data(DataChange::Any)), &["a.tif"])).is_none(), "still being written");
+        assert!(new_scan_path(&event(EventKind::Remove(RemoveKind::File), &["a.tif"])).is_none());
+    }
+
+    #[test]
+    fn a_read_that_fails_once_is_retried() {
+        let path = std::env::temp_dir().join(format!("scan-split-retry-{}.png", std::process::id()));
+        std::fs::write(&path, b"half written").unwrap();
+        let writer_path = path.clone();
+        // The scan is completed while the first read has already failed.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            image::RgbImage::from_pixel(8, 8, image::Rgb([9; 3])).save(&writer_path).unwrap();
+        });
+        let (img, _) = read_scan_retrying(&path, Duration::from_millis(500)).expect("second read should succeed");
+        assert_eq!((img.width(), img.height()), (8, 8));
+        writer.join().unwrap();
+
+        std::fs::write(&path, b"never valid").unwrap();
+        assert!(read_scan_retrying(&path, Duration::from_millis(1)).is_err(), "gives up in the end");
+        std::fs::remove_file(&path).unwrap();
     }
 }

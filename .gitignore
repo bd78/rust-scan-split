@@ -2,3 +2,4 @@ target/
 tests/source/
 tests/destination/
 tests/expected/
+graphify-out/
